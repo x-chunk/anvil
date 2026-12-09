@@ -7,7 +7,8 @@ import (
 	"sync"
 )
 
-// ErrClosed is returned by Submit after the pool has been shut down.
+// ErrClosed is returned by Submit and SubmitCtx once the pool has been shut
+// down, including to calls that were blocked on a full queue at that time.
 var ErrClosed = errors.New("worker: pool is closed")
 
 // Response is the outcome of a Task: the value returned by Exec, or the
@@ -39,7 +40,13 @@ type Pool[V any] struct {
 	wg        sync.WaitGroup
 	size      int
 
-	mu     sync.RWMutex
+	// done is closed by Shutdown to wake submitters blocked on a full
+	// queue. submitters counts the SubmitCtx calls past the closed check,
+	// so Shutdown can wait for them before it closes tasksChan.
+	done       chan struct{}
+	submitters sync.WaitGroup
+
+	mu     sync.Mutex
 	closed bool
 
 	startOnce sync.Once
@@ -55,6 +62,7 @@ func New[V any](size, queueSize int) *Pool[V] {
 	return &Pool[V]{
 		tasksChan: make(chan Task[V], queueSize),
 		size:      size,
+		done:      make(chan struct{}),
 	}
 }
 
@@ -78,34 +86,43 @@ func (wp *Pool[V]) Submit(task Task[V]) error {
 // SubmitCtx is like Submit but gives up with ctx.Err() if ctx is done
 // before the task could be enqueued.
 func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
-	// The read lock keeps Shutdown from closing the channel under a
-	// concurrent send. Workers keep draining the queue until it is closed,
-	// so a Submit blocked on a full queue can't stall Shutdown forever.
-	wp.mu.RLock()
-	defer wp.mu.RUnlock()
-
-	if wp.closed {
-		return ErrClosed
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
+	// No lock is held across the blocking send below: Shutdown must be able
+	// to start while submitters wait for room in the queue, even if no
+	// worker is draining it.
+	wp.mu.Lock()
+	if wp.closed {
+		wp.mu.Unlock()
+		return ErrClosed
+	}
+	// Registered under mu, so Shutdown can't miss this submitter.
+	wp.submitters.Add(1)
+	wp.mu.Unlock()
+	defer wp.submitters.Done()
+
 	select {
 	case wp.tasksChan <- task:
 		return nil
+	case <-wp.done:
+		return ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
 // Shutdown stops accepting tasks, lets queued tasks finish and waits for
-// the workers to exit. It is safe to call more than once.
+// the workers to exit. Submitters blocked on a full queue return ErrClosed.
+// It is safe to call more than once.
 func (wp *Pool[V]) Shutdown() {
 	wp.mu.Lock()
 	if !wp.closed {
 		wp.closed = true
-		close(wp.tasksChan)
+		close(wp.done)       // wakes every blocked submitter
+		wp.submitters.Wait() // they return promptly now
+		close(wp.tasksChan)  // no sender is left, so closing is safe
 	}
 	wp.mu.Unlock()
 

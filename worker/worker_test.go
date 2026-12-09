@@ -204,3 +204,53 @@ func TestSubmitCtxAlreadyCancelled(t *testing.T) {
 		t.Fatalf("SubmitCtx err = %v, want context.Canceled", err)
 	}
 }
+
+func TestShutdownUnblocksSubmitWithoutWorkers(t *testing.T) {
+	// Never started, unbuffered queue: the submitter can't get through.
+	wp := New[int](1, 0)
+
+	errc := make(chan error, 1)
+	go func() {
+		errc <- wp.Submit(Task[int]{Exec: func(context.Context) (int, error) { return 0, nil }})
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	shutdown := make(chan struct{})
+	go func() { wp.Shutdown(); close(shutdown) }()
+
+	recv(t, shutdown)
+	if err := recv(t, errc); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Submit err = %v, want ErrClosed", err)
+	}
+}
+
+func TestSubmitCtxHonorsDeadlineWhileShutdownWaits(t *testing.T) {
+	wp := New[int](1, 0)
+	wp.Start(context.Background())
+
+	// Keep the only worker busy so Shutdown has to wait for it.
+	release := make(chan struct{})
+	started := make(chan struct{})
+	if err := wp.Submit(Task[int]{Exec: func(context.Context) (int, error) {
+		close(started)
+		<-release
+		return 0, nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	go wp.Shutdown()
+	time.Sleep(20 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() {
+		errc <- wp.SubmitCtx(ctx, Task[int]{Exec: func(context.Context) (int, error) { return 0, nil }})
+	}()
+
+	if err := recv(t, errc); !errors.Is(err, ErrClosed) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SubmitCtx err = %v, want ErrClosed or DeadlineExceeded", err)
+	}
+	close(release)
+}

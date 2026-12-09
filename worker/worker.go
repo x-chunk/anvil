@@ -66,8 +66,11 @@ type Task[V any] struct {
 }
 
 // Pool runs tasks on a fixed number of goroutines fed from a bounded
-// queue. Create it with New, call Start once, submit tasks with
-// Submit or SubmitCtx and finish with Shutdown.
+// queue. Create it with New, call Start once, run work with Do or Go (or
+// the lower-level Submit and SubmitCtx) and finish with Shutdown.
+//
+// A Pool runs tasks of one result type V. To share one concurrency limit
+// between tasks with different result types, use a Pool[any].
 //
 // Cancelling the context passed to Start makes the pool refuse new tasks
 // and answer queued ones with ErrStopped, but the workers keep running
@@ -194,6 +197,60 @@ func (p *Pool[V]) submit(ctx context.Context, task Task[V], block bool) error {
 		return ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// Go runs fn on the pool and returns a channel that receives its one
+// Response. The channel is buffered, so the worker never blocks on it and
+// the result may be ignored. The error is the one SubmitCtx would return;
+// no response comes in that case.
+//
+// fn receives a context that carries the values of ctx and is cancelled
+// when ctx or the pool context is done. If ctx is already done when a
+// worker picks the task up, fn is not called and the response holds
+// ctx.Err(); a done pool context is reported with ErrStopped as for any
+// task.
+func (p *Pool[V]) Go(ctx context.Context, fn func(context.Context) (V, error)) (<-chan Response[V], error) {
+	if fn == nil {
+		return nil, ErrNilExec
+	}
+	res := make(chan Response[V], 1)
+	err := p.SubmitCtx(ctx, Task[V]{
+		Result: res,
+		Exec: func(poolCtx context.Context) (V, error) {
+			// The submitter may have given up while the task was queued.
+			if err := ctx.Err(); err != nil {
+				var zero V
+				return zero, err
+			}
+			taskCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(poolCtx, cancel)
+			defer stop()
+			return fn(taskCtx)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// Do runs fn on the pool and waits for its result. It returns ctx.Err()
+// early if ctx is done first; fn then still runs, or is skipped, with a
+// cancelled context as described for Go.
+func (p *Pool[V]) Do(ctx context.Context, fn func(context.Context) (V, error)) (V, error) {
+	res, err := p.Go(ctx, fn)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+	select {
+	case r := <-res:
+		return r.Value, r.Err
+	case <-ctx.Done():
+		var zero V
+		return zero, ctx.Err()
 	}
 }
 

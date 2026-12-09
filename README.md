@@ -32,9 +32,10 @@ wp := worker.New[int](4, 16) // 4 workers, queue of 16
 wp.Start(ctx)
 defer wp.Shutdown()
 
-result := make(chan worker.Response[int], 1) // buffered: the worker never blocks on it
-wp.Submit(worker.Task[int]{Result: result, Exec: compute})
-res := <-result
+n, err := wp.Do(ctx, compute) // runs compute on the pool and waits for it
+if err != nil {
+	return err
+}
 ```
 
 ```go

@@ -410,7 +410,7 @@ func TestStartRejectsNilContext(t *testing.T) {
 		}
 	}()
 	//lint:ignore SA1012 testing the nil check
-	New[int](1, 1).Start(nil) //nolint:staticcheck
+	New[int](1, 1).Start(nil)
 }
 
 func TestSubmitRejectsNilExec(t *testing.T) {
@@ -438,5 +438,87 @@ func TestTrySubmitAndIntrospection(t *testing.T) {
 	wp.Shutdown()
 	if err := wp.TrySubmit(noop); !errors.Is(err, ErrClosed) {
 		t.Fatalf("TrySubmit after Shutdown = %v, want ErrClosed", err)
+	}
+}
+
+func TestDoReturnsResult(t *testing.T) {
+	type key struct{}
+	wp := New[int](1, 1)
+	wp.Start(context.Background())
+	defer wp.Shutdown()
+
+	ctx := context.WithValue(context.Background(), key{}, 6)
+	v, err := wp.Do(ctx, func(ctx context.Context) (int, error) {
+		return ctx.Value(key{}).(int) * 7, nil
+	})
+	if v != 42 || err != nil {
+		t.Fatalf("Do = %d, %v; want 42, nil", v, err)
+	}
+}
+
+func TestDoReturnsEarlyAndCancelsTask(t *testing.T) {
+	wp := New[int](1, 1)
+	wp.Start(context.Background())
+	defer wp.Shutdown()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	taskDone := make(chan error, 1)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	_, err := wp.Do(ctx, func(ctx context.Context) (int, error) {
+		<-ctx.Done()
+		taskDone <- ctx.Err()
+		return 0, ctx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Do err = %v, want context.Canceled", err)
+	}
+	if err := recv(t, taskDone); !errors.Is(err, context.Canceled) {
+		t.Fatalf("task saw %v, want a cancelled context", err)
+	}
+}
+
+func TestGoCancelledByPoolContext(t *testing.T) {
+	poolCtx, cancel := context.WithCancel(context.Background())
+	wp := New[int](1, 1)
+	wp.Start(poolCtx)
+	defer wp.Shutdown()
+
+	started := make(chan struct{})
+	res, err := wp.Go(context.Background(), func(ctx context.Context) (int, error) {
+		close(started)
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	cancel()
+	if got := recv(t, res); !errors.Is(got.Err, context.Canceled) {
+		t.Fatalf("Err = %v, want context.Canceled", got.Err)
+	}
+}
+
+func TestGoSkipsTaskWhenSubmitterGaveUp(t *testing.T) {
+	wp := New[int](1, 1) // not started yet
+	defer wp.Shutdown()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var ran atomic.Bool
+	res, err := wp.Go(ctx, func(context.Context) (int, error) { ran.Store(true); return 1, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	wp.Start(context.Background())
+
+	if got := recv(t, res); !errors.Is(got.Err, context.Canceled) {
+		t.Fatalf("Err = %v, want context.Canceled", got.Err)
+	}
+	if ran.Load() {
+		t.Fatal("fn ran although its submitter gave up")
 	}
 }

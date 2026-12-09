@@ -3,14 +3,17 @@ package pipes
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"go.xchunk.org/anvil/v2/worker"
 )
 
 // item is the outcome of the middleware for one input value.
 type item[In, Out any] struct {
+	seq uint64 // position in the input, counted from 0
 	in  In
 	out Out
 	err error
@@ -30,24 +33,52 @@ type run[In, Out any] struct {
 	p       *Pipe[In, Out]
 	process Middleware[In, Out]
 
-	// ctx is the context passed to Start, extended with cancel so a fatal
-	// error can stop the pipe. The middleware runs with it and sends to
-	// out give up when it is done.
+	// ctx stops the intake. It is the context passed to Start, extended
+	// with cancel so a fatal error can stop the pipe.
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 
-	mu       sync.Mutex
-	fatalErr error // first error that stopped the pipe, guarded by mu
+	// work is the context of the values already taken from in: the
+	// middleware runs with it and sends to out give up when it is done. It
+	// is ctx itself, unless WithDrainTimeout gives in-flight values extra
+	// time after ctx is done.
+	work       context.Context
+	cancelWork context.CancelCauseFunc
+
+	mu          sync.Mutex
+	fatalErr    error       // first error that stopped the pipe
+	interrupted bool        // the intake or a value was cut short by ctx
+	drainTimer  *time.Timer // ends the drain, see WithDrainTimeout
+	stopDrain   func() bool // unregisters the start of the drain
+	inflight    map[uint64]In
 }
 
 func newRun[In, Out any](p *Pipe[In, Out], ctx context.Context, process Middleware[In, Out]) *run[In, Out] {
 	r := &run[In, Out]{p: p, process: process}
 	r.ctx, r.cancel = context.WithCancelCause(ctx)
+
+	if p.drainTimeout <= 0 {
+		r.work, r.cancelWork = r.ctx, r.cancel
+		return r
+	}
+
+	// Keep the values of ctx but not its cancellation, which starts the
+	// drain instead.
+	r.work, r.cancelWork = context.WithCancelCause(context.WithoutCancel(ctx))
+	r.stopDrain = context.AfterFunc(ctx, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.drainTimer == nil {
+			r.drainTimer = time.AfterFunc(p.drainTimeout, func() {
+				r.cancelWork(context.Cause(ctx))
+			})
+		}
+	})
 	return r
 }
 
 // stop records err as the reason the pipe stops, unless one is already
-// recorded, and cancels the remaining work.
+// recorded, and cancels the remaining work at once, without a drain.
 func (r *run[In, Out]) stop(err error) {
 	r.mu.Lock()
 	if r.fatalErr == nil {
@@ -55,10 +86,22 @@ func (r *run[In, Out]) stop(err error) {
 	}
 	r.mu.Unlock()
 	r.cancel(err)
+	r.cancelWork(err)
 }
 
 func (r *run[In, Out]) run() error {
-	defer r.cancel(nil)
+	defer func() {
+		if r.stopDrain != nil {
+			r.stopDrain()
+		}
+		r.mu.Lock()
+		if r.drainTimer != nil {
+			r.drainTimer.Stop()
+		}
+		r.mu.Unlock()
+		r.cancelWork(nil)
+		r.cancel(nil)
+	}()
 
 	async := r.p.middleware != nil && (r.p.workerPool != nil || r.p.concurrency > 0)
 	switch {
@@ -75,9 +118,10 @@ func (r *run[In, Out]) run() error {
 	if r.fatalErr != nil {
 		return r.fatalErr
 	}
-	// The context passed to Start, not r.ctx: a fatal error has been
-	// handled above, so whatever is left is the caller's cancellation.
-	return context.Cause(r.ctx)
+	if r.interrupted {
+		return context.Cause(r.ctx)
+	}
+	return nil
 }
 
 // next waits for the next input value. It reports false once in is closed
@@ -87,18 +131,25 @@ func (r *run[In, Out]) next() (In, bool) {
 	case v, ok := <-r.p.in:
 		return v, ok
 	case <-r.ctx.Done():
+		r.setInterrupted()
 		var zero In
 		return zero, false
 	}
 }
 
+func (r *run[In, Out]) setInterrupted() {
+	r.mu.Lock()
+	r.interrupted = true
+	r.mu.Unlock()
+}
+
 func (r *run[In, Out]) sequential() {
-	for {
+	for seq := uint64(0); ; seq++ {
 		v, ok := r.next()
 		if !ok {
 			return
 		}
-		r.finish(r.call(r.ctx, v))
+		r.finish(r.call(r.work, seq, v))
 	}
 }
 
@@ -119,7 +170,7 @@ func (r *run[In, Out]) concurrent() {
 		<-collected
 	}()
 
-	for {
+	for seq := uint64(0); ; seq++ {
 		v, ok := r.next()
 		if !ok {
 			return
@@ -128,11 +179,12 @@ func (r *run[In, Out]) concurrent() {
 		select {
 		case slots <- struct{}{}:
 		case <-r.ctx.Done():
+			r.drop(v, context.Cause(r.ctx))
 			return
 		}
 
 		submitted++
-		go r.callAndSend(r.ctx, v, results)
+		go r.callAndSend(r.work, seq, v, results)
 	}
 }
 
@@ -142,6 +194,9 @@ func (r *run[In, Out]) pooled() {
 	// a Response with an error means Exec did not run: the pool is closed
 	// or its context is done.
 	acks := make(chan worker.Response[Out])
+	// The values whose outcome hasn't arrived yet, so the ones whose Exec
+	// never ran can still be reported.
+	r.inflight = make(map[uint64]In)
 
 	collected := make(chan struct{})
 	pending := make(chan int, 1)
@@ -154,34 +209,46 @@ func (r *run[In, Out]) pooled() {
 	defer func() {
 		pending <- submitted
 		<-collected
+		for _, v := range r.inflight {
+			r.drop(v, context.Cause(r.work))
+		}
 	}()
 
-	for {
+	for seq := uint64(0); ; seq++ {
 		v, ok := r.next()
 		if !ok {
 			return
 		}
+
+		r.mu.Lock()
+		r.inflight[seq] = v
+		r.mu.Unlock()
 
 		err := r.p.workerPool.SubmitCtx(r.ctx, worker.Task[Out]{
 			Result: acks,
 			Exec: func(poolCtx context.Context) (Out, error) {
 				// The middleware gets the pipe's context, as documented,
 				// cancelled also when the pool's context is done.
-				ctx, cancel := context.WithCancel(r.ctx)
+				ctx, cancel := context.WithCancel(r.work)
 				defer cancel()
 				stop := context.AfterFunc(poolCtx, cancel)
 				defer stop()
 
-				r.callAndSend(ctx, v, results)
+				r.callAndSend(ctx, seq, v, results)
 				var zero Out
 				return zero, nil
 			},
 		})
 		if err != nil {
+			r.mu.Lock()
+			delete(r.inflight, seq)
+			r.mu.Unlock()
+
 			if r.ctx.Err() == nil {
 				// The pool is closed or its context is done.
 				r.stop(err)
 			}
+			r.drop(v, context.Cause(r.ctx))
 			return
 		}
 		submitted++
@@ -199,13 +266,19 @@ func (r *run[In, Out]) collect(results <-chan item[In, Out], acks <-chan worker.
 		select {
 		case it := <-results:
 			done++
+			if r.inflight != nil {
+				r.mu.Lock()
+				delete(r.inflight, it.seq)
+				r.mu.Unlock()
+			}
 			r.finish(it)
 			if release != nil {
 				release()
 			}
 		case res := <-acks:
 			if res.Err != nil && !errors.Is(res.Err, worker.ErrGoexit) {
-				// Exec did not run, so the value never reaches results.
+				// Exec did not run, so the value never reaches results;
+				// it stays in r.inflight and is reported at the end.
 				done++
 				r.stop(res.Err)
 			}
@@ -216,8 +289,8 @@ func (r *run[In, Out]) collect(results <-chan item[In, Out], acks <-chan worker.
 
 // call runs the middleware for v. A panic becomes a *worker.PanicError, the
 // same error a worker pool reports.
-func (r *run[In, Out]) call(ctx context.Context, v In) (it item[In, Out]) {
-	it.in = v
+func (r *run[In, Out]) call(ctx context.Context, seq uint64, v In) (it item[In, Out]) {
+	it.seq, it.in = seq, v
 	defer func() {
 		if rec := recover(); rec != nil {
 			var zero Out
@@ -231,14 +304,14 @@ func (r *run[In, Out]) call(ctx context.Context, v In) (it item[In, Out]) {
 // callAndSend runs the middleware for v and hands the outcome to the
 // collector. The collector counts on exactly one outcome per value, so one
 // is sent even if the middleware calls runtime.Goexit.
-func (r *run[In, Out]) callAndSend(ctx context.Context, v In, results chan<- item[In, Out]) {
+func (r *run[In, Out]) callAndSend(ctx context.Context, seq uint64, v In, results chan<- item[In, Out]) {
 	sent := false
 	defer func() {
 		if !sent {
-			results <- item[In, Out]{in: v, err: worker.ErrGoexit}
+			results <- item[In, Out]{seq: seq, in: v, err: worker.ErrGoexit}
 		}
 	}()
-	it := r.call(ctx, v)
+	it := r.call(ctx, seq, v)
 	sent = true
 	results <- it
 }
@@ -252,10 +325,22 @@ func (r *run[In, Out]) finish(it item[In, Out]) {
 		}
 		return
 	}
-	select {
-	case r.p.out <- it.out:
-	case <-r.ctx.Done():
+
+	if r.work.Err() == nil {
+		select {
+		case r.p.out <- it.out:
+			return
+		case <-r.work.Done():
+		}
 	}
+	r.drop(it.in, context.Cause(r.work))
+}
+
+// drop reports a value that was taken from in but won't reach out because
+// the pipe is stopping.
+func (r *run[In, Out]) drop(v In, cause error) {
+	r.setInterrupted()
+	r.reportFailure(v, fmt.Errorf("%w: %w", ErrDropped, cause))
 }
 
 // fail passes a failed value to the error and failure handlers.
@@ -269,7 +354,7 @@ func (r *run[In, Out]) fail(v In, err error) {
 // reportFailure passes v and err to the failure handler only.
 func (r *run[In, Out]) reportFailure(v In, err error) {
 	if r.p.onFailure != nil {
-		r.guard(func() { r.p.onFailure(r.ctx, v, err) })
+		r.guard(func() { r.p.onFailure(r.work, v, err) })
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.xchunk.org/anvil/v2/worker"
 )
@@ -20,7 +21,10 @@ type Pipe[In any, Out any] struct {
 	onError     func(error)
 	onFailure   func(ctx context.Context, v In, err error)
 	stopOnError bool
-	workerPool  *worker.Pool[Out]
+	// drainTimeout is how long values in flight may still reach out after
+	// the context passed to Start is done; 0 drops them at once.
+	drainTimeout time.Duration
+	workerPool   *worker.Pool[Out]
 	// concurrency limits in-flight middleware calls when there is no worker
 	// pool; 0 means the pipe is sequential unless workerPool is set.
 	concurrency int
@@ -38,6 +42,13 @@ var ErrMiddlewareRequired = errors.New("pipes: middleware is required when input
 // ErrAlreadyStarted is returned by Start when it is called on a Pipe that
 // has been started before. A Pipe is single-use.
 var ErrAlreadyStarted = errors.New("pipes: pipe was already started")
+
+// ErrDropped is reported to the handler set with WithFailureHandler for a
+// value that was taken from in but won't reach out because the pipe is
+// stopping. It wraps the reason: the error of the context passed to Start,
+// or the error that stopped the pipe. The handler of WithErrorHandler
+// doesn't receive it.
+var ErrDropped = errors.New("pipes: value dropped")
 
 // Middleware converts a value of a pipe. It receives the context passed to
 // Start. A value for which it returns an error is dropped instead of being
@@ -83,9 +94,14 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 
 // Start processes values until in is closed (returns nil) or ctx is done
 // (returns ctx.Err()), then waits for work still in flight and closes out.
-// It blocks, so run it in its own goroutine. Middleware calls still running
-// at cancellation see a cancelled context; one that ignores it delays the
-// return of Start.
+// It blocks, so run it in its own goroutine.
+//
+// Cancellation stops the pipe: values already taken from in but not yet
+// sent to out are dropped and reported to the handler of
+// WithFailureHandler with ErrDropped; use WithDrainTimeout to let them
+// through first. Middleware calls still running see a cancelled context;
+// one that ignores it delays the return of Start. Start returns nil only
+// if in was closed and every value was processed.
 //
 // By default values are processed one at a time, in order. In async modes
 // (WithWorkerPool, WithConcurrency) middleware calls overlap and

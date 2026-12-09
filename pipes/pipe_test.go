@@ -847,3 +847,105 @@ func TestStopOnErrorReturnsFirstError(t *testing.T) {
 		})
 	}
 }
+
+func TestCancellationReportsDroppedValues(t *testing.T) {
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			dropped := make(chan error, 10)
+
+			in, out := make(chan int), make(chan int) // nobody reads out
+			p := NewPipe(in, out, mode,
+				WithMiddleware(pure(func(v int) int { return v })),
+				WithFailureHandler[int, int](func(_ context.Context, v int, err error) { dropped <- err }),
+			)
+			done := make(chan error, 1)
+			go func() { done <- p.Start(ctx) }()
+
+			in <- 1 // taken by the pipe, but it can't reach out
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+
+			if err, _ := recv(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start = %v, want context.Canceled", err)
+			}
+			if err, _ := recv(t, dropped); !errors.Is(err, ErrDropped) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("handler got %v, want ErrDropped wrapping context.Canceled", err)
+			}
+		})
+	}
+}
+
+func TestStartReturnsCancellationWhenFinalValueIsDropped(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	in, out := make(chan int, 1), make(chan int)
+	p := NewPipe(in, out, WithConcurrency[int, int](1), WithMiddleware(pure(func(v int) int { return v })))
+	in <- 1
+	close(in) // the input is complete, but its only value never reaches out
+
+	done := make(chan error, 1)
+	go func() { done <- p.Start(ctx) }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	if err, _ := recv(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start = %v, want context.Canceled: a value was lost", err)
+	}
+}
+
+func TestDrainTimeoutLetsInFlightValuesThrough(t *testing.T) {
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			started, release := make(chan struct{}), make(chan struct{})
+			in, out := make(chan int), make(chan int, 1)
+			p := NewPipe(in, out, mode,
+				WithDrainTimeout[int, int](time.Second),
+				WithMiddleware(func(ctx context.Context, v int) (int, error) {
+					close(started)
+					select {
+					case <-release:
+						return v * 10, nil
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
+				}),
+			)
+			done := make(chan error, 1)
+			go func() { done <- p.Start(ctx) }()
+
+			in <- 7
+			recv(t, started)
+			cancel() // the middleware must not see this
+			time.Sleep(20 * time.Millisecond)
+			close(release)
+
+			if got, _ := recv(t, out); got != 70 {
+				t.Fatalf("got %d, want the drained value 70", got)
+			}
+			if err, _ := recv(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start = %v, want context.Canceled", err)
+			}
+		})
+	}
+}
+
+func TestDrainTimeoutExpires(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	dropped := make(chan error, 1)
+	in, out := make(chan int), make(chan int) // nobody reads out
+	p := NewPipe(in, out,
+		WithDrainTimeout[int, int](30*time.Millisecond),
+		WithFailureHandler[int, int](func(_ context.Context, _ int, err error) { dropped <- err }),
+	)
+	done := make(chan error, 1)
+	go func() { done <- p.Start(ctx) }()
+
+	in <- 1
+	cancel()
+	if err, _ := recv(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start = %v, want context.Canceled", err)
+	}
+	if err, _ := recv(t, dropped); !errors.Is(err, ErrDropped) {
+		t.Fatalf("handler got %v, want ErrDropped", err)
+	}
+}

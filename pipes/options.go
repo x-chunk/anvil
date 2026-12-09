@@ -2,6 +2,7 @@ package pipes
 
 import (
 	"context"
+	"time"
 
 	"go.xchunk.org/anvil/v2/worker"
 )
@@ -82,5 +83,19 @@ func WithFailureHandler[In any, Out any](fn func(ctx context.Context, v In, err 
 func WithStopOnError[In any, Out any]() Option[In, Out] {
 	return func(p *Pipe[In, Out]) {
 		p.stopOnError = true
+	}
+}
+
+// WithDrainTimeout makes a Pipe finish the values in flight when the
+// context passed to Start is done: the pipe stops reading in at once, but
+// values it already took may still go through the middleware and reach
+// out for up to d. Values still in flight after d are dropped as without
+// this option. During the drain the middleware runs with a context that
+// carries the values of the Start context but none of its deadline, and is
+// cancelled when the drain ends. An error that stops the pipe, such as one
+// from WithStopOnError, skips the drain. A non-positive d disables it.
+func WithDrainTimeout[In any, Out any](d time.Duration) Option[In, Out] {
+	return func(p *Pipe[In, Out]) {
+		p.drainTimeout = d
 	}
 }

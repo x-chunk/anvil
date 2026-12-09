@@ -5,13 +5,17 @@ on:
     branches: [master]
   pull_request:
 
+# The jobs only read the repository.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # 1.27 is the minimum version declared in go.mod.
-        go-version: ["1.27", "stable"]
+        # 1.22 is the minimum version declared in go.mod.
+        go-version: ["1.22", "stable"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -27,4 +31,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      # Pinned, so an upstream release can't change or break the check.
+      - run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+
+  api-compatibility:
+    # Reports changes to the exported API that break semantic versioning
+    # against the latest v2 release.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gorelease needs the release tags
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: gorelease
+        run: |
+          base="$(git describe --tags --abbrev=0 --match 'v2.*')"
+          go run golang.org/x/exp/cmd/gorelease@v0.0.0-20261206190424-7640f1e0f9bf -base="$base"

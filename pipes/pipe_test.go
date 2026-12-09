@@ -408,12 +408,12 @@ func TestWithConcurrencyRejectsNonPositive(t *testing.T) {
 func TestWithConcurrencyAndWorkerPoolLastWins(t *testing.T) {
 	wp := worker.New[int](1, 1)
 
-	p := NewPipe[int](nil, nil, WithWorkerPool[int, int](wp), WithConcurrency[int, int](2))
+	p := NewPipe(make(chan int), make(chan int), WithWorkerPool[int, int](wp), WithConcurrency[int, int](2))
 	if p.workerPool != nil || p.concurrency != 2 {
 		t.Fatalf("WithConcurrency after WithWorkerPool: pool=%v concurrency=%d", p.workerPool, p.concurrency)
 	}
 
-	p = NewPipe[int](nil, nil, WithConcurrency[int, int](2), WithWorkerPool[int, int](wp))
+	p = NewPipe(make(chan int), make(chan int), WithConcurrency[int, int](2), WithWorkerPool[int, int](wp))
 	if p.workerPool != wp || p.concurrency != 0 {
 		t.Fatalf("WithWorkerPool after WithConcurrency: pool=%v concurrency=%d", p.workerPool, p.concurrency)
 	}
@@ -550,4 +550,30 @@ func TestStartTwiceAfterMiddlewareRequired(t *testing.T) {
 	if err := p.Start(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
 		t.Fatalf("second Start = %v, want ErrAlreadyStarted", err)
 	}
+}
+
+func TestNewPipeRejectsNilChannels(t *testing.T) {
+	for name, build := range map[string]func(){
+		"in":  func() { NewPipe[int, int](nil, make(chan int)) },
+		"out": func() { NewPipe[int, int](make(chan int), nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if r, _ := recover().(string); !strings.HasPrefix(r, "pipes: ") {
+					t.Fatalf("recovered %q, want a pipes: panic", r)
+				}
+			}()
+			build()
+		})
+	}
+}
+
+func TestNewPipeSkipsNilOptions(t *testing.T) {
+	in, out := make(chan int), make(chan int)
+	go NewPipe(in, out, nil, WithMiddleware(pure(func(v int) int { return v + 1 }))).Start(context.Background())
+	in <- 1
+	if got, _ := recv(t, out); got != 2 {
+		t.Fatalf("got %d, want 2", got)
+	}
+	close(in)
 }

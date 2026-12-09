@@ -59,15 +59,24 @@ func (l *pauseGate) init() {
 
 // NewPipe creates a Pipe that moves values from in to out. Without a
 // middleware it forwards values unchanged, which requires In and Out to be
-// the same type.
+// the same type. It panics if in or out is nil; nil options are ignored.
 func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out]) *Pipe[In, Out] {
+	if in == nil {
+		panic("pipes: nil input channel")
+	}
+	if out == nil {
+		panic("pipes: nil output channel")
+	}
+
 	pipe := &Pipe[In, Out]{
 		in:  in,
 		out: out,
 	}
 
 	for _, opt := range opts {
-		opt(pipe)
+		if opt != nil {
+			opt(pipe)
+		}
 	}
 
 	return pipe

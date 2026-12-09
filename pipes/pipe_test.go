@@ -176,7 +176,13 @@ func TestPipeCancelWhileWorkerPoolQueueFull(t *testing.T) {
 	in, out := make(chan int, 3), make(chan int, 3)
 	p := NewPipe(in, out,
 		WithWorkerPool[int, int](wp),
-		WithMiddleware(pure(func(v int) int { <-block; return v })),
+		WithMiddleware(func(ctx context.Context, v int) (int, error) {
+			select {
+			case <-block:
+			case <-ctx.Done(): // the pipe's cancellation reaches the middleware
+			}
+			return v, nil
+		}),
 	)
 	for i := 0; i < 3; i++ {
 		in <- i
@@ -598,4 +604,170 @@ func TestNewPipeSkipsNilOptions(t *testing.T) {
 		t.Fatalf("got %d, want 2", got)
 	}
 	close(in)
+}
+
+// modes lists the three ways a pipe can run its middleware. The worker
+// pool is started with ctx and shut down when the test ends.
+func modes(t *testing.T, ctx context.Context) map[string]Option[int, int] {
+	wp := worker.New[int](2, 2)
+	wp.Start(ctx)
+	t.Cleanup(wp.Shutdown)
+	return map[string]Option[int, int]{
+		"sequential":  nil,
+		"concurrency": WithConcurrency[int, int](2),
+		"worker-pool": WithWorkerPool[int, int](wp),
+	}
+}
+
+func TestMiddlewareReceivesStartContextInAllModes(t *testing.T) {
+	type key struct{}
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.WithValue(context.Background(), key{}, 99)
+			in, out := make(chan int), make(chan int)
+			go NewPipe(in, out, mode, WithMiddleware(func(ctx context.Context, v int) (int, error) {
+				n, _ := ctx.Value(key{}).(int)
+				return n, nil
+			})).Start(ctx)
+
+			in <- 0
+			if got, _ := recv(t, out); got != 99 {
+				t.Fatalf("got %d, want the value from the Start context", got)
+			}
+			close(in)
+		})
+	}
+}
+
+func TestPipeCancelReachesRunningMiddlewareInAllModes(t *testing.T) {
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan struct{})
+			in, out := make(chan int, 1), make(chan int)
+			p := NewPipe(in, out, mode, WithMiddleware(func(ctx context.Context, v int) (int, error) {
+				close(started)
+				<-ctx.Done()
+				return 0, ctx.Err()
+			}))
+			in <- 1
+
+			done := make(chan error, 1)
+			go func() { done <- p.Start(ctx) }()
+			recv(t, started)
+			cancel()
+			if err, _ := recv(t, done); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Start = %v, want context.Canceled", err)
+			}
+		})
+	}
+}
+
+func TestMiddlewarePanicIsReportedInAllModes(t *testing.T) {
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			errc := make(chan error, 2)
+			in, out := make(chan int), make(chan int)
+			p := NewPipe(in, out, mode,
+				WithMiddleware(func(_ context.Context, v int) (int, error) {
+					if v == 0 {
+						panic("boom")
+					}
+					return v, nil
+				}),
+				WithErrorHandler[int, int](func(err error) { errc <- err }),
+			)
+			done := make(chan error, 1)
+			go func() { done <- p.Start(context.Background()) }()
+
+			go func() { in <- 0; in <- 1; close(in) }()
+			if got := collect(out); fmt.Sprint(got) != "[1]" {
+				t.Fatalf("results = %v, want [1]", got)
+			}
+			var pe *worker.PanicError
+			if err, _ := recv(t, errc); !errors.As(err, &pe) || pe.Value != "boom" {
+				t.Fatalf("handler got %v, want a *worker.PanicError", err)
+			}
+			if err, _ := recv(t, done); err != nil {
+				t.Fatalf("Start = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestErrorHandlerPanicStopsPipe(t *testing.T) {
+	in, out := make(chan int), make(chan int)
+	p := NewPipe(in, out,
+		WithConcurrency[int, int](2),
+		WithMiddleware(func(context.Context, int) (int, error) { return 0, errors.New("fail") }),
+		WithErrorHandler[int, int](func(error) { panic("handler") }),
+	)
+	done := make(chan error, 1)
+	go func() { done <- p.Start(context.Background()) }()
+	in <- 1
+
+	var pe *worker.PanicError
+	if err, _ := recv(t, done); !errors.As(err, &pe) || pe.Value != "handler" {
+		t.Fatalf("Start = %v, want a *worker.PanicError from the handler", err)
+	}
+}
+
+func TestWorkerPoolModeHasBackpressure(t *testing.T) {
+	wp := worker.New[int](2, 2)
+	wp.Start(context.Background())
+	defer wp.Shutdown()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	in, out := make(chan int), make(chan int) // nobody reads out
+	p := NewPipe(in, out,
+		WithWorkerPool[int, int](wp),
+		WithMiddleware(pure(func(v int) int { return v })),
+	)
+	done := make(chan error, 1)
+	go func() { done <- p.Start(ctx) }()
+
+	accepted := 0
+	for accepted < 100 {
+		select {
+		case in <- accepted:
+			accepted++
+			continue
+		case <-time.After(50 * time.Millisecond):
+		}
+		break
+	}
+	// 2 workers blocked on the collector, 2 queued tasks, 1 value at the
+	// collector and 1 in the intake waiting for room in the queue.
+	if accepted > 6 {
+		t.Fatalf("accepted %d values without a consumer, want at most 6", accepted)
+	}
+
+	cancel()
+	if err, _ := recv(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start = %v, want context.Canceled", err)
+	}
+}
+
+func TestPipeStopsWhenPoolContextIsDone(t *testing.T) {
+	poolCtx, cancelPool := context.WithCancel(context.Background())
+	wp := worker.New[int](1, 4)
+	wp.Start(poolCtx)
+	defer wp.Shutdown()
+	cancelPool()
+
+	in, out := make(chan int, 3), make(chan int, 3)
+	p := NewPipe(in, out,
+		WithWorkerPool[int, int](wp),
+		WithMiddleware(pure(func(v int) int { return v })),
+	)
+	for i := range 3 {
+		in <- i
+	}
+	close(in)
+
+	if err := p.Start(context.Background()); !errors.Is(err, worker.ErrStopped) {
+		t.Fatalf("Start = %v, want worker.ErrStopped", err)
+	}
 }

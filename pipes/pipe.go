@@ -80,15 +80,21 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 
 // Start processes values until in is closed (returns nil) or ctx is done
 // (returns ctx.Err()), then waits for work still in flight and closes out.
-// It blocks, so run it in its own goroutine.
+// It blocks, so run it in its own goroutine. Middleware calls still running
+// at cancellation see a cancelled context; one that ignores it delays the
+// return of Start.
 //
 // By default values are processed one at a time, in order. In async modes
 // (WithWorkerPool, WithConcurrency) middleware calls overlap and
-// results reach out in completion order, not input order.
+// results reach out in completion order, not input order. In every mode a
+// panic in the middleware is recovered and reported like a middleware
+// error, as a *worker.PanicError.
 //
-// Start also returns early with the pool's error if a worker pool set with
-// WithWorkerPool has been shut down, and with ErrMiddlewareRequired if the
-// pipe has no middleware and In differs from Out.
+// Start returns early with an error wrapping the pool's error if a worker
+// pool set with WithWorkerPool has been shut down or its context is done,
+// and with ErrMiddlewareRequired if the pipe has no middleware and In
+// differs from Out. A panic in the error handler stops the pipe as well;
+// Start then returns a *worker.PanicError.
 //
 // A Pipe is single-use: only the first call to Start runs it, any later
 // call returns ErrAlreadyStarted without touching the channels.
@@ -97,125 +103,30 @@ func (p *Pipe[In, Out]) Start(ctx context.Context) error {
 		return ErrAlreadyStarted
 	}
 
-	hasMiddleware := p.middleware != nil
-	async := p.workerPool != nil || p.concurrency > 0
-
-	process := p.middleware
-	if process == nil {
-		if reflect.TypeFor[In]() != reflect.TypeFor[Out]() {
-			close(p.out)
-			return ErrMiddlewareRequired
-		}
-		// Without a middleware values are forwarded as they are, which is
-		// only possible when both channels carry the same type.
-		process = func(_ context.Context, v In) (Out, error) {
-			out, _ := any(v).(Out)
-			return out, nil
-		}
-	}
-
-	// handle reports whether the value should be forwarded.
-	handle := func(err error) bool {
-		if err == nil {
-			return true
-		}
-		if p.onError != nil {
-			p.onError(err)
-		}
-		return false
-	}
-
-	var sem chan struct{}
-	if p.concurrency > 0 {
-		sem = make(chan struct{}, p.concurrency)
-	}
-
-	var inflight sync.WaitGroup
-	defer func() {
-		inflight.Wait()
+	process, err := p.processor()
+	if err != nil {
 		close(p.out)
-	}()
-
-	for {
-		select {
-		case v, ok := <-p.in:
-			if !ok {
-				return nil
-			}
-
-			if !async || !hasMiddleware {
-				out, err := process(ctx, v)
-				if !handle(err) {
-					continue
-				}
-				if !send(ctx, p.out, out) {
-					return ctx.Err()
-				}
-				continue
-			}
-
-			if p.workerPool != nil {
-				// Buffered so the worker never blocks on a result nobody waits for.
-				resultCh := make(chan worker.Response[Out], 1)
-
-				err := p.workerPool.SubmitCtx(ctx, worker.Task[Out]{
-					Result: resultCh,
-					Exec: func(ctx context.Context) (Out, error) {
-						return process(ctx, v)
-					},
-				})
-				if err != nil {
-					return err
-				}
-
-				inflight.Add(1)
-				go func() {
-					defer inflight.Done()
-					select {
-					case res := <-resultCh:
-						if handle(res.Err) {
-							send(ctx, p.out, res.Value)
-						}
-					case <-ctx.Done():
-					}
-				}()
-
-				continue
-			}
-
-			if sem != nil {
-				select {
-				case sem <- struct{}{}:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-
-			inflight.Add(1)
-			go func() {
-				defer inflight.Done()
-				if sem != nil {
-					defer func() { <-sem }()
-				}
-				out, err := process(ctx, v)
-				if handle(err) {
-					send(ctx, p.out, out)
-				}
-			}()
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return err
 	}
+
+	defer close(p.out)
+	return newRun(p, ctx, process).run()
 }
 
-// send delivers v to ch unless ctx is cancelled first.
-func send[T any](ctx context.Context, ch chan<- T, v T) bool {
-	select {
-	case ch <- v:
-		return true
-	case <-ctx.Done():
-		return false
+// processor returns the function that converts each value.
+func (p *Pipe[In, Out]) processor() (Middleware[In, Out], error) {
+	if p.middleware != nil {
+		return p.middleware, nil
 	}
+	if reflect.TypeFor[In]() != reflect.TypeFor[Out]() {
+		return nil, ErrMiddlewareRequired
+	}
+	// Without a middleware values are forwarded as they are, which is only
+	// possible when both channels carry the same type.
+	return func(_ context.Context, v In) (Out, error) {
+		out, _ := any(v).(Out)
+		return out, nil
+	}, nil
 }
 
 // Read receives the next result from out. It blocks while the pipe is

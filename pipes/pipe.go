@@ -45,16 +45,12 @@ var ErrAlreadyStarted = errors.New("pipes: pipe was already started")
 type Middleware[In any, Out any] func(ctx context.Context, v In) (Out, error)
 
 // pauseGate is the pause state shared by Read and Write. Its zero value is
-// ready to use.
+// ready to use (not paused).
 type pauseGate struct {
-	once sync.Once
-	cond *sync.Cond
-	mu   sync.Mutex
-	is   bool
-}
-
-func (l *pauseGate) init() {
-	l.once.Do(func() { l.cond = sync.NewCond(&l.mu) })
+	mu sync.Mutex
+	// paused is non-nil while paused and closed on resume, which makes the
+	// wait selectable together with a context.
+	paused chan struct{}
 }
 
 // NewPipe creates a Pipe that moves values from in to out. Without a
@@ -226,7 +222,7 @@ func send[T any](ctx context.Context, ch chan<- T, v T) bool {
 // paused (see Pause); ok is false once out is closed. Code that must not be
 // affected by Pause can use the channels directly.
 func (p *Pipe[In, Out]) Read() (Out, bool) {
-	p.gate.wait()
+	_ = p.gate.wait(context.Background(), nil, nil)
 
 	v, ok := <-p.out
 	return v, ok
@@ -236,36 +232,62 @@ func (p *Pipe[In, Out]) Read() (Out, bool) {
 // Pause). Code that must not be affected by Pause can use the channels
 // directly.
 func (p *Pipe[In, Out]) Write(v In) {
-	p.gate.wait()
+	_ = p.gate.wait(context.Background(), nil, nil)
 	p.in <- v
 }
 
 // Pause makes Read and Write block until Resume is called. The processing
-// done by Start and direct use of the channels are not affected.
+// done by Start and direct use of the channels are not affected. Pauses
+// don't nest: a single Resume releases the pipe however many times Pause
+// was called.
 func (p *Pipe[In, Out]) Pause() {
-	p.gate.set(true)
+	p.gate.pause()
 }
 
 // Resume releases Read and Write calls blocked by Pause.
 func (p *Pipe[In, Out]) Resume() {
-	p.gate.set(false)
+	p.gate.resume()
 }
 
-func (l *pauseGate) set(paused bool) {
-	l.init()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.is = paused
-	l.cond.Broadcast()
+// pause closes the gate. Pauses don't nest: one resume reopens it no
+// matter how many times pause was called.
+func (g *pauseGate) pause() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.paused == nil {
+		g.paused = make(chan struct{})
+	}
 }
 
-func (l *pauseGate) wait() {
-	l.init()
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// resume opens the gate and releases every waiter.
+func (g *pauseGate) resume() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.paused != nil {
+		close(g.paused)
+		g.paused = nil
+	}
+}
 
-	for l.is {
-		l.cond.Wait()
+// wait blocks while the gate is closed. It returns nil once the gate is
+// open, ctx.Err() if ctx is done first and errStop if stop is closed first.
+// A nil stop never fires.
+func (g *pauseGate) wait(ctx context.Context, stop <-chan struct{}, errStop error) error {
+	for {
+		g.mu.Lock()
+		paused := g.paused
+		g.mu.Unlock()
+		if paused == nil {
+			return nil
+		}
+
+		select {
+		case <-paused:
+			// Resumed, but it may have been paused again since: recheck.
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stop:
+			return errStop
+		}
 	}
 }

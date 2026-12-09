@@ -252,20 +252,42 @@ func TestPipePauseResume(t *testing.T) {
 }
 
 func TestPauseGateZeroValueIsUsable(t *testing.T) {
-	var l pauseGate
-	l.wait() // not paused: must return immediately
+	var g pauseGate
+	ctx := context.Background()
+	if err := g.wait(ctx, nil, nil); err != nil { // not paused: returns at once
+		t.Fatal(err)
+	}
 
-	l.set(true)
+	g.pause()
+	g.pause() // pausing twice is fine
 	released := make(chan struct{})
-	go func() { l.wait(); close(released) }()
+	go func() { g.wait(ctx, nil, nil); close(released) }()
 
 	select {
 	case <-released:
-		t.Fatal("Wait returned while paused")
+		t.Fatal("wait returned while paused")
 	case <-time.After(50 * time.Millisecond):
 	}
-	l.set(false)
+	g.resume()
 	recv(t, released)
+}
+
+func TestPauseGateWaitIsCancellable(t *testing.T) {
+	var g pauseGate
+	g.pause()
+	defer g.resume()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := g.wait(ctx, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait = %v, want context.Canceled", err)
+	}
+
+	stop, errStop := make(chan struct{}), errors.New("stop")
+	close(stop)
+	if err := g.wait(context.Background(), stop, errStop); err != errStop {
+		t.Fatalf("wait = %v, want the stop error", err)
+	}
 }
 
 func TestPipeWithoutMiddlewareForwards(t *testing.T) {

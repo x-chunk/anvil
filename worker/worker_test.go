@@ -366,3 +366,30 @@ func TestGoexitReportsAndReplacesWorker(t *testing.T) {
 		t.Fatalf("got %+v, want 7: the worker was not replaced", got)
 	}
 }
+
+func TestShutdownCtxStopsWaiting(t *testing.T) {
+	wp := New[int](1, 1)
+	wp.Start(context.Background())
+
+	release, started := make(chan struct{}), make(chan struct{})
+	wp.Submit(Task[int]{Exec: func(context.Context) (int, error) {
+		close(started)
+		<-release
+		return 0, nil
+	}})
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := wp.ShutdownCtx(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ShutdownCtx err = %v, want DeadlineExceeded", err)
+	}
+	if err := wp.Submit(Task[int]{Exec: func(context.Context) (int, error) { return 0, nil }}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Submit after ShutdownCtx err = %v, want ErrClosed", err)
+	}
+
+	close(release)
+	if err := wp.ShutdownCtx(context.Background()); err != nil {
+		t.Fatalf("second ShutdownCtx err = %v, want nil", err)
+	}
+}

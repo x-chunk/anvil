@@ -77,6 +77,10 @@ type Pool[V any] struct {
 	done       chan struct{}
 	submitters sync.WaitGroup
 
+	// exited is closed once every worker has returned after Shutdown.
+	exited     chan struct{}
+	exitedOnce sync.Once
+
 	mu    sync.Mutex
 	state int
 	ctx   context.Context // set by Start
@@ -93,6 +97,7 @@ func New[V any](size, queueSize int) *Pool[V] {
 		tasksChan: make(chan Task[V], queueSize),
 		size:      size,
 		done:      make(chan struct{}),
+		exited:    make(chan struct{}),
 	}
 }
 
@@ -160,7 +165,18 @@ func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 // the workers to exit. Submitters blocked on a full queue return ErrClosed.
 // If the pool was never started, the queued tasks don't run and get
 // ErrClosed as their response. It is safe to call more than once.
+//
+// Shutdown waits for every queued and running task; use ShutdownCtx to
+// bound the wait. Calling it from inside a task deadlocks, because it
+// waits for the worker running that task.
 func (wp *Pool[V]) Shutdown() {
+	_ = wp.ShutdownCtx(context.Background())
+}
+
+// ShutdownCtx is like Shutdown but stops waiting when ctx is done and
+// returns ctx.Err(). The pool is closed for new tasks either way, and the
+// workers keep finishing the queued tasks in the background.
+func (wp *Pool[V]) ShutdownCtx(ctx context.Context) error {
 	wp.mu.Lock()
 	if wp.state != stateClosed {
 		started := wp.state == stateStarted
@@ -179,7 +195,19 @@ func (wp *Pool[V]) Shutdown() {
 	}
 	wp.mu.Unlock()
 
-	wp.wg.Wait()
+	wp.exitedOnce.Do(func() {
+		go func() {
+			wp.wg.Wait()
+			close(wp.exited)
+		}()
+	})
+
+	select {
+	case <-wp.exited:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (wp *Pool[V]) worker(ctx context.Context) {

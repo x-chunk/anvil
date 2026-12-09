@@ -1,7 +1,7 @@
 # anvil
 
 Anvil — a small Go library of generic building blocks: a TTL cache, a worker
-pool, channel pipes and a `Result[T]` type.
+pool and channel pipes.
 
 ```sh
 go get go.xchunk.org/anvil/v2
@@ -17,7 +17,6 @@ Requires Go 1.27 or newer. The code of the previous major version lives on the
 | [`cache`](cache) | **Deprecated:** moved to [`go.xchunk.org/cache`](https://pkg.go.dev/go.xchunk.org/cache). In-memory TTL cache, safe for concurrent use. `GetOrSet` shares one load between concurrent callers, `SetWithTTL` sets a per-item lifetime, expired items are swept automatically. A TTL of 0 means no expiry. |
 | [`worker`](worker) | `Pool`: a fixed number of workers fed from a bounded queue. Context-aware, recovers from panics in tasks. |
 | [`pipes`](pipes) | `Pipe[In, Out]`: connects channels through a (possibly concurrent, possibly fallible) processing step, with `Pause`/`Resume`. |
-| [`result`](result) | `Result[T]`: a value or an error, with `Of`, `Map`, `AndThen`, `OrElse`, `MapErr`, `UnwrapOrElse`, `All`, `Must`. **Experimental** — the API may change in any release. |
 
 ## Examples
 
@@ -49,13 +48,6 @@ p := pipes.NewPipe(in, out,
 go p.Start(ctx)
 ```
 
-```go
-// Result: chain fallible steps with generic methods.
-n := result.Of(strconv.Atoi("12")).
-	Map(func(n int) int { return n * 2 }).
-	UnwrapOr(-1)
-```
-
 More runnable examples live next to the code in `example_test.go` files;
 see also `go doc`.
 
@@ -66,8 +58,7 @@ see also `go doc`.
 | `anvil.NewCache`, `anvil.CacheItem` | `cache.New`, `cache.Item` |
 | `Cache` with `ttl <= 0` expired items immediately | `ttl <= 0` means no expiry |
 | `anvil.NewWorkerPool`, `anvil.WorkerPool`, `anvil.ErrPoolClosed` | `worker.New`, `worker.Pool`, `worker.ErrClosed` |
-| `anvil.Result` and friends | `result.Result` and friends |
-| `Map(r, f)`, `AndThen(r, f)` | `r.Map(f)`, `r.AndThen(f)` |
+| `anvil.Result` and friends | removed |
 | `FSM`, `FSMComparable` | removed |
 | `pipes.Pipe[T]`, `pipes.TransformPipe[In, Out]` | `pipes.Pipe[In, Out]` (`Pipe[T, T]` for one type) |
 | `NewTransformPipe`, `WithTransform*` | `NewPipe`, `With*` |
@@ -78,5 +69,4 @@ see also `go doc`.
 
 ## Versioning
 
-The module follows [semantic versioning](https://semver.org). Experimental
-APIs are marked as such in their doc comments.
+The module follows [semantic versioning](https://semver.org).

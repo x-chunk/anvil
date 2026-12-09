@@ -949,3 +949,27 @@ func TestDrainTimeoutExpires(t *testing.T) {
 		t.Fatalf("handler got %v, want ErrDropped", err)
 	}
 }
+
+func TestKeepOutOpenAllowsFanIn(t *testing.T) {
+	out := make(chan int)
+	var wg sync.WaitGroup
+	for i := range 2 {
+		in := make(chan int, 1)
+		in <- i
+		close(in)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := NewPipe(in, out, WithKeepOutOpen[int, int]()).Start(context.Background()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	go func() { wg.Wait(); close(out) }()
+
+	got := collect(out)
+	sort.Ints(got)
+	if fmt.Sprint(got) != "[0 1]" {
+		t.Fatalf("got %v, want [0 1]", got)
+	}
+}

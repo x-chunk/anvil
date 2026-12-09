@@ -24,6 +24,7 @@ type Pipe[In any, Out any] struct {
 	// drainTimeout is how long values in flight may still reach out after
 	// the context passed to Start is done; 0 drops them at once.
 	drainTimeout time.Duration
+	keepOutOpen  bool
 	workerPool   *worker.Pool[Out]
 	// concurrency limits in-flight middleware calls when there is no worker
 	// pool; 0 means the pipe is sequential unless workerPool is set.
@@ -70,6 +71,12 @@ type pauseGate struct {
 // NewPipe creates a Pipe that moves values from in to out. Without a
 // middleware it forwards values unchanged, which requires In and Out to be
 // the same type. It panics if in or out is nil; nil options are ignored.
+//
+// The pipe only reads in and never closes it: closing in is how the
+// producer ends the stream. The pipe writes out and, by default, closes it
+// when Start returns, so out must not be closed by anyone else; pass
+// WithKeepOutOpen to keep it open, for example when several pipes write to
+// the same channel.
 func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out]) *Pipe[In, Out] {
 	if in == nil {
 		panic("pipes: nil input channel")
@@ -93,7 +100,8 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 }
 
 // Start processes values until in is closed (returns nil) or ctx is done
-// (returns ctx.Err()), then waits for work still in flight and closes out.
+// (returns ctx.Err()), then waits for work still in flight and closes out,
+// unless WithKeepOutOpen is set.
 // It blocks, so run it in its own goroutine.
 //
 // Cancellation stops the pipe: values already taken from in but not yet
@@ -122,13 +130,14 @@ func (p *Pipe[In, Out]) Start(ctx context.Context) error {
 		return ErrAlreadyStarted
 	}
 
-	process, err := p.processor()
-	if err != nil {
-		close(p.out)
-		return err
+	if !p.keepOutOpen {
+		defer close(p.out)
 	}
 
-	defer close(p.out)
+	process, err := p.processor()
+	if err != nil {
+		return err
+	}
 	return newRun(p, ctx, process).run()
 }
 

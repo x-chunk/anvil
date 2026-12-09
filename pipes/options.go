@@ -99,3 +99,13 @@ func WithDrainTimeout[In any, Out any](d time.Duration) Option[In, Out] {
 		p.drainTimeout = d
 	}
 }
+
+// WithKeepOutOpen makes Start leave out open when it returns, which is
+// otherwise closed. It allows fan-in: several pipes write to one channel,
+// and the caller closes it after every Start has returned, for example
+// with a sync.WaitGroup.
+func WithKeepOutOpen[In any, Out any]() Option[In, Out] {
+	return func(p *Pipe[In, Out]) {
+		p.keepOutOpen = true
+	}
+}

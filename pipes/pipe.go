@@ -33,6 +33,14 @@ type Pipe[In any, Out any] struct {
 	gate pauseGate
 
 	started atomic.Bool
+	done    chan struct{} // closed when Start returns
+	err     error         // returned by Start, written before done is closed
+
+	// Guard closing in through CloseInput against concurrent WriteCtx.
+	inMu      sync.Mutex
+	inClosed  bool
+	inClosing chan struct{}
+	writers   sync.WaitGroup
 }
 
 // ErrMiddlewareRequired is returned by Start when a Pipe has no
@@ -43,6 +51,13 @@ var ErrMiddlewareRequired = errors.New("pipes: middleware is required when input
 // ErrAlreadyStarted is returned by Start when it is called on a Pipe that
 // has been started before. A Pipe is single-use.
 var ErrAlreadyStarted = errors.New("pipes: pipe was already started")
+
+// ErrStopped is returned by ReadCtx and WriteCtx when the pipe has stopped:
+// Start has returned, or out is closed.
+var ErrStopped = errors.New("pipes: pipe is stopped")
+
+// ErrInputClosed is returned by WriteCtx after CloseInput.
+var ErrInputClosed = errors.New("pipes: input is closed")
 
 // ErrDropped is reported to the handler set with WithFailureHandler for a
 // value that was taken from in but won't reach out because the pipe is
@@ -86,8 +101,10 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 	}
 
 	pipe := &Pipe[In, Out]{
-		in:  in,
-		out: out,
+		in:        in,
+		out:       out,
+		done:      make(chan struct{}),
+		inClosing: make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -125,10 +142,14 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 //
 // A Pipe is single-use: only the first call to Start runs it, any later
 // call returns ErrAlreadyStarted without touching the channels.
-func (p *Pipe[In, Out]) Start(ctx context.Context) error {
+func (p *Pipe[In, Out]) Start(ctx context.Context) (err error) {
 	if !p.started.CompareAndSwap(false, true) {
 		return ErrAlreadyStarted
 	}
+	defer func() {
+		p.err = err
+		close(p.done)
+	}()
 
 	if !p.keepOutOpen {
 		defer close(p.out)
@@ -159,9 +180,10 @@ func (p *Pipe[In, Out]) processor() (Middleware[In, Out], error) {
 
 // Read receives the next result from out. It blocks while the pipe is
 // paused (see Pause); ok is false once out is closed. Code that must not be
-// affected by Pause can use the channels directly.
+// affected by Pause can use the channels directly. Read can't be cancelled;
+// ReadCtx can.
 func (p *Pipe[In, Out]) Read() (Out, bool) {
-	_ = p.gate.wait(context.Background(), nil, nil)
+	_ = p.gate.wait(context.Background(), p.done, nil)
 
 	v, ok := <-p.out
 	return v, ok
@@ -169,10 +191,105 @@ func (p *Pipe[In, Out]) Read() (Out, bool) {
 
 // Write sends v to the pipe's input. It blocks while the pipe is paused (see
 // Pause). Code that must not be affected by Pause can use the channels
-// directly.
+// directly. Write can't be cancelled, blocks forever once the pipe has
+// stopped and panics if in is closed; WriteCtx has none of these problems.
 func (p *Pipe[In, Out]) Write(v In) {
-	_ = p.gate.wait(context.Background(), nil, nil)
+	_ = p.gate.wait(context.Background(), p.done, nil)
 	p.in <- v
+}
+
+// ReadCtx is like Read but gives up with ctx.Err() when ctx is done, and
+// returns ErrStopped once out is closed or Start has returned and out has
+// no value left. It also honors Pause.
+func (p *Pipe[In, Out]) ReadCtx(ctx context.Context) (Out, error) {
+	var zero Out
+	if err := p.gate.wait(ctx, p.done, nil); err != nil {
+		return zero, err
+	}
+
+	select {
+	case v, ok := <-p.out:
+		if !ok {
+			return zero, ErrStopped
+		}
+		return v, nil
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-p.done:
+		// With WithKeepOutOpen, out may still hold buffered values.
+		select {
+		case v, ok := <-p.out:
+			if ok {
+				return v, nil
+			}
+		default:
+		}
+		return zero, ErrStopped
+	}
+}
+
+// WriteCtx is like Write but gives up with ctx.Err() when ctx is done,
+// returns ErrStopped once Start has returned and ErrInputClosed after
+// CloseInput. It also honors Pause.
+func (p *Pipe[In, Out]) WriteCtx(ctx context.Context, v In) error {
+	if err := p.gate.wait(ctx, p.done, ErrStopped); err != nil {
+		return err
+	}
+
+	// No lock is held across the send, so CloseInput can't be blocked by
+	// a writer; it waits for the registered writers instead.
+	p.inMu.Lock()
+	if p.inClosed {
+		p.inMu.Unlock()
+		return ErrInputClosed
+	}
+	p.writers.Add(1)
+	p.inMu.Unlock()
+	defer p.writers.Done()
+
+	select {
+	case p.in <- v:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.done:
+		return ErrStopped
+	case <-p.inClosing:
+		return ErrInputClosed
+	}
+}
+
+// CloseInput closes in, which ends the stream: Start processes the values
+// already written and returns nil. WriteCtx calls blocked at that moment
+// return ErrInputClosed. It is safe to call more than once, but in must not
+// be closed by anyone else.
+func (p *Pipe[In, Out]) CloseInput() {
+	p.inMu.Lock()
+	defer p.inMu.Unlock()
+	if p.inClosed {
+		return
+	}
+	p.inClosed = true
+	close(p.inClosing)
+	p.writers.Wait()
+	close(p.in)
+}
+
+// Done returns a channel that is closed when Start returns. Start has
+// closed out by then, unless WithKeepOutOpen is set.
+func (p *Pipe[In, Out]) Done() <-chan struct{} {
+	return p.done
+}
+
+// Err returns the error Start returned, or nil while it hasn't returned
+// yet.
+func (p *Pipe[In, Out]) Err() error {
+	select {
+	case <-p.done:
+		return p.err
+	default:
+		return nil
+	}
 }
 
 // Pause makes Read and Write block until Resume is called. The processing

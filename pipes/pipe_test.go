@@ -973,3 +973,83 @@ func TestKeepOutOpenAllowsFanIn(t *testing.T) {
 		t.Fatalf("got %v, want [0 1]", got)
 	}
 }
+
+func TestDoneAndErr(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := NewPipe(make(chan int), make(chan int))
+	go p.Start(ctx)
+
+	if p.Err() != nil {
+		t.Fatal("Err before Start returned is not nil")
+	}
+	cancel()
+	recv(t, p.Done())
+	if !errors.Is(p.Err(), context.Canceled) {
+		t.Fatalf("Err = %v, want context.Canceled", p.Err())
+	}
+}
+
+func TestWriteCtxAndReadCtx(t *testing.T) {
+	in, out := make(chan int), make(chan int)
+	p := NewPipe(in, out, WithMiddleware(pure(func(v int) int { return v * 2 })))
+	go p.Start(context.Background())
+	ctx := context.Background()
+
+	go func() {
+		if err := p.WriteCtx(ctx, 21); err != nil {
+			t.Error(err)
+		}
+		p.CloseInput()
+	}()
+	if v, err := p.ReadCtx(ctx); v != 42 || err != nil {
+		t.Fatalf("ReadCtx = %d, %v; want 42, nil", v, err)
+	}
+	if _, err := p.ReadCtx(ctx); !errors.Is(err, ErrStopped) {
+		t.Fatalf("ReadCtx after the end = %v, want ErrStopped", err)
+	}
+	if err := p.WriteCtx(ctx, 1); !errors.Is(err, ErrStopped) && !errors.Is(err, ErrInputClosed) {
+		t.Fatalf("WriteCtx after CloseInput = %v, want ErrInputClosed or ErrStopped", err)
+	}
+	if err := p.Err(); err != nil {
+		t.Fatalf("Start = %v, want nil after CloseInput", err)
+	}
+}
+
+func TestWriteCtxReturnsWhenPipeStops(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := NewPipe(make(chan int), make(chan int))
+	go p.Start(ctx)
+	cancel()
+	recv(t, p.Done())
+
+	if err := p.WriteCtx(context.Background(), 1); !errors.Is(err, ErrStopped) {
+		t.Fatalf("WriteCtx = %v, want ErrStopped", err)
+	}
+}
+
+func TestWriteCtxCancelledWhilePaused(t *testing.T) {
+	p := NewPipe(make(chan int), make(chan int))
+	p.Pause()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := p.WriteCtx(ctx, 1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WriteCtx = %v, want DeadlineExceeded", err)
+	}
+	if _, err := p.ReadCtx(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ReadCtx = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestCloseInputReleasesBlockedWriter(t *testing.T) {
+	p := NewPipe(make(chan int), make(chan int)) // not started: nobody reads in
+	errc := make(chan error, 1)
+	go func() { errc <- p.WriteCtx(context.Background(), 1) }()
+	time.Sleep(20 * time.Millisecond)
+
+	p.CloseInput()
+	p.CloseInput() // idempotent
+	if err, _ := recv(t, errc); !errors.Is(err, ErrInputClosed) {
+		t.Fatalf("WriteCtx = %v, want ErrInputClosed", err)
+	}
+}

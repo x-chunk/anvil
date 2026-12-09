@@ -283,10 +283,12 @@ func (r *run[In, Out]) pooled() {
 
 // collect receives the outcome of every submitted value and finishes it.
 // It returns once pending has delivered the number of submitted values and
-// that many outcomes have arrived, so no middleware goroutine or worker is
-// ever left blocked on results. release, if not nil, is called after each
-// outcome is finished. With WithOrdered, outcomes are finished in input
-// order.
+// every one of them has completed, so no middleware goroutine or worker is
+// ever left blocked: in pool mode (acks not nil) a value completes with its
+// Response from the pool, which comes after its outcome on results, if
+// any; otherwise with its outcome. release, if not nil, is called after
+// each outcome is finished. With WithOrdered, outcomes are finished in
+// input order.
 func (r *run[In, Out]) collect(results <-chan item[In, Out], acks <-chan worker.Response[Out], pending <-chan int, release func()) {
 	var (
 		buffered = make(map[uint64]item[In, Out]) // WithOrdered only
@@ -330,7 +332,9 @@ func (r *run[In, Out]) collect(results <-chan item[In, Out], acks <-chan worker.
 	for total < 0 || done < total {
 		select {
 		case it := <-results:
-			done++
+			if acks == nil {
+				done++
+			}
 			if r.inflight != nil {
 				r.mu.Lock()
 				delete(r.inflight, it.seq)
@@ -343,10 +347,10 @@ func (r *run[In, Out]) collect(results <-chan item[In, Out], acks <-chan worker.
 			buffered[it.seq] = it
 			flush()
 		case res := <-acks:
+			done++
 			if res.Err != nil && !errors.Is(res.Err, worker.ErrGoexit) {
 				// Exec did not run, so the value never reaches results;
 				// it stays in r.inflight and is reported at the end.
-				done++
 				r.stop(res.Err)
 				flush()
 			}

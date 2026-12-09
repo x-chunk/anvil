@@ -1208,3 +1208,24 @@ func TestOrderedBoundsTheBuffer(t *testing.T) {
 		t.Fatalf("got %v, want 0..9 in order", got)
 	}
 }
+
+func TestPipeReleasesPoolWorkersWhenDone(t *testing.T) {
+	wp := worker.New[int](1, 0)
+	wp.Start(context.Background())
+	defer wp.Shutdown()
+
+	in, out := make(chan int), make(chan int)
+	p := NewPipe(in, out, WithWorkerPool[int, int](wp), WithMiddleware(pure(func(v int) int { return v })))
+	go p.Start(context.Background())
+	go func() { in <- 1; close(in) }()
+	collect(out)
+	recv(t, p.Done())
+
+	// The only worker must be free again: it used to stay blocked on the
+	// pool's Response for the last value after the pipe had finished.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if v, err := wp.Do(ctx, func(context.Context) (int, error) { return 5, nil }); v != 5 || err != nil {
+		t.Fatalf("Do = %d, %v; want 5, nil", v, err)
+	}
+}

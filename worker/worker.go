@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 )
 
@@ -184,18 +185,37 @@ func (wp *Pool[V]) Shutdown() {
 func (wp *Pool[V]) worker(ctx context.Context) {
 	defer wp.wg.Done()
 	for job := range wp.tasksChan {
-		var res Response[V]
-
-		// Keep draining the queue after cancellation so every submitted
-		// task still gets a response.
-		if ctx.Err() != nil {
-			res.Err = stoppedError(ctx)
-		} else {
-			res.Value, res.Err = safeExec(ctx, job.Exec)
-		}
-
-		wp.deliver(job.Result, res)
+		wp.run(ctx, job)
 	}
+}
+
+// run executes one task and delivers its response.
+func (wp *Pool[V]) run(ctx context.Context, job Task[V]) {
+	completed := false
+	defer func() {
+		// Panics are recovered by safeExec, so the only way to get here
+		// without completing is runtime.Goexit, which ends this goroutine
+		// no matter what. Answer the task and keep the pool at full size;
+		// wg can't reach zero in between, because this worker's Done runs
+		// after the Add.
+		if !completed {
+			wp.deliver(job.Result, Response[V]{Err: ErrGoexit})
+			wp.wg.Add(1)
+			go wp.worker(ctx)
+		}
+	}()
+
+	var res Response[V]
+	// Keep draining the queue after cancellation so every submitted task
+	// still gets a response.
+	if ctx.Err() != nil {
+		res.Err = stoppedError(ctx)
+	} else {
+		res.Value, res.Err = safeExec(ctx, job.Exec)
+	}
+	completed = true
+
+	wp.deliver(job.Result, res)
 }
 
 // deliver sends res to ch. While the pool runs it blocks until the
@@ -219,14 +239,39 @@ func (wp *Pool[V]) deliver(ch chan Response[V], res Response[V]) {
 	}
 }
 
-// safeExec runs exec and converts a panic into an error so that one bad
-// task can't take down the worker (and the whole process).
+// safeExec runs exec and converts a panic into a *PanicError so that one
+// bad task can't take down the worker (and the whole process).
 func safeExec[V any](ctx context.Context, exec func(context.Context) (V, error)) (v V, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			var zero V
-			v, err = zero, fmt.Errorf("worker: task panicked: %v", r)
+			v, err = zero, &PanicError{Value: r, Stack: debug.Stack()}
 		}
 	}()
 	return exec(ctx)
 }
+
+// PanicError is the Response error of a task that panicked.
+type PanicError struct {
+	// Value is the value passed to panic.
+	Value any
+	// Stack is the stack trace of the goroutine that panicked, captured
+	// where the panic was recovered.
+	Stack []byte
+}
+
+func (e *PanicError) Error() string {
+	return fmt.Sprintf("worker: task panicked: %v", e.Value)
+}
+
+// Unwrap returns Value if it is an error, so errors.Is and errors.As see
+// through a task that did panic(err).
+func (e *PanicError) Unwrap() error {
+	err, _ := e.Value.(error)
+	return err
+}
+
+// ErrGoexit is the Response error of a task that called runtime.Goexit,
+// for example through t.FailNow in a test helper. The pool replaces the
+// worker that exited.
+var ErrGoexit = errors.New("worker: task called runtime.Goexit")

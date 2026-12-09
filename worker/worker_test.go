@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -318,5 +319,50 @@ func TestStartRacingShutdown(t *testing.T) {
 		wp := New[int](4, 1)
 		go wp.Start(context.Background())
 		wp.Shutdown()
+	}
+}
+
+func TestPanicErrorKeepsValueAndStack(t *testing.T) {
+	wp := New[int](1, 1)
+	wp.Start(context.Background())
+	defer wp.Shutdown()
+
+	sentinel := errors.New("sentinel")
+	res := make(chan Response[int], 1)
+	wp.Submit(Task[int]{Result: res, Exec: func(context.Context) (int, error) { panic(sentinel) }})
+
+	got := recv(t, res)
+	var pe *PanicError
+	if !errors.As(got.Err, &pe) {
+		t.Fatalf("Err = %T %v, want *PanicError", got.Err, got.Err)
+	}
+	if pe.Value != sentinel || len(pe.Stack) == 0 {
+		t.Fatalf("PanicError = %+v, want the panic value and a stack", pe)
+	}
+	if !errors.Is(got.Err, sentinel) {
+		t.Fatal("errors.Is does not see the panic value")
+	}
+	if want := "worker: task panicked: sentinel"; got.Err.Error() != want {
+		t.Fatalf("message = %q, want %q", got.Err.Error(), want)
+	}
+}
+
+func TestGoexitReportsAndReplacesWorker(t *testing.T) {
+	wp := New[int](1, 2)
+	wp.Start(context.Background())
+	defer wp.Shutdown()
+
+	bad, good := make(chan Response[int], 1), make(chan Response[int], 1)
+	wp.Submit(Task[int]{Result: bad, Exec: func(context.Context) (int, error) {
+		runtime.Goexit()
+		return 0, nil
+	}})
+	wp.Submit(Task[int]{Result: good, Exec: func(context.Context) (int, error) { return 7, nil }})
+
+	if got := recv(t, bad); !errors.Is(got.Err, ErrGoexit) {
+		t.Fatalf("Err = %v, want ErrGoexit", got.Err)
+	}
+	if got := recv(t, good); got.Value != 7 {
+		t.Fatalf("got %+v, want 7: the worker was not replaced", got)
 	}
 }

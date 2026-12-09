@@ -9,11 +9,34 @@ import (
 
 // ErrClosed is returned by Submit and SubmitCtx once the pool has been shut
 // down, including to calls that were blocked on a full queue at that time.
+// Tasks still queued when a pool that was never started is shut down get
+// it as their Response error.
 var ErrClosed = errors.New("worker: pool is closed")
 
+// ErrStopped reports that the context passed to Start is done, so the pool
+// can't run tasks any more. It wraps the context's error: errors.Is matches
+// both ErrStopped and, for example, context.Canceled. SubmitCtx returns it
+// once the context is done, and tasks dequeued after that get it as their
+// Response error.
+var ErrStopped = errors.New("worker: pool context is done")
+
+// stoppedError returns the error reported for work refused because ctx is
+// done.
+func stoppedError(ctx context.Context) error {
+	return fmt.Errorf("%w: %w", ErrStopped, ctx.Err())
+}
+
+// Pool states, in the only order they can change.
+const (
+	stateNew = iota
+	stateStarted
+	stateClosed
+)
+
 // Response is the outcome of a Task: the value returned by Exec, or the
-// error it returned. A panic in Exec and a cancelled pool context are also
-// reported through Err.
+// error it returned. A panic in Exec, a done pool context (ErrStopped) and
+// a pool shut down before it started (ErrClosed) are also reported through
+// Err.
 type Response[V any] struct {
 	Value V
 	Err   error
@@ -38,6 +61,10 @@ type Task[V any] struct {
 // Pool runs tasks on a fixed number of goroutines fed from a bounded
 // queue. Create it with New, call Start once, submit tasks with
 // Submit or SubmitCtx and finish with Shutdown.
+//
+// Cancelling the context passed to Start makes the pool refuse new tasks
+// and answer queued ones with ErrStopped, but the workers keep running
+// until Shutdown is called, so Shutdown is required in every case.
 type Pool[V any] struct {
 	tasksChan chan Task[V]
 	wg        sync.WaitGroup
@@ -49,10 +76,9 @@ type Pool[V any] struct {
 	done       chan struct{}
 	submitters sync.WaitGroup
 
-	mu     sync.Mutex
-	closed bool
-
-	startOnce sync.Once
+	mu    sync.Mutex
+	state int
+	ctx   context.Context // set by Start
 }
 
 // New creates a pool of size workers with room for queueSize
@@ -70,14 +96,22 @@ func New[V any](size, queueSize int) *Pool[V] {
 }
 
 // Start launches the workers. Only the first call has an effect; later
-// calls are ignored, so the pool never runs more than size workers.
+// calls, and calls after Shutdown, are ignored, so the pool never runs more
+// than size workers.
 func (wp *Pool[V]) Start(ctx context.Context) {
-	wp.startOnce.Do(func() {
-		for range wp.size {
-			wp.wg.Add(1)
-			go wp.worker(ctx)
-		}
-	})
+	// mu orders wg.Add against the wg.Wait in Shutdown.
+	wp.mu.Lock()
+	defer wp.mu.Unlock()
+	if wp.state != stateNew {
+		return
+	}
+	wp.state = stateStarted
+	wp.ctx = ctx
+
+	wp.wg.Add(wp.size)
+	for range wp.size {
+		go wp.worker(ctx)
+	}
 }
 
 // Submit enqueues a task, blocking while the queue is full. It returns
@@ -87,7 +121,8 @@ func (wp *Pool[V]) Submit(task Task[V]) error {
 }
 
 // SubmitCtx is like Submit but gives up with ctx.Err() if ctx is done
-// before the task could be enqueued.
+// before the task could be enqueued. Once the context passed to Start is
+// done it returns an error wrapping ErrStopped.
 func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -97,9 +132,13 @@ func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 	// to start while submitters wait for room in the queue, even if no
 	// worker is draining it.
 	wp.mu.Lock()
-	if wp.closed {
+	if wp.state == stateClosed {
 		wp.mu.Unlock()
 		return ErrClosed
+	}
+	if wp.state == stateStarted && wp.ctx.Err() != nil {
+		wp.mu.Unlock()
+		return stoppedError(wp.ctx)
 	}
 	// Registered under mu, so Shutdown can't miss this submitter.
 	wp.submitters.Add(1)
@@ -118,14 +157,24 @@ func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 
 // Shutdown stops accepting tasks, lets queued tasks finish and waits for
 // the workers to exit. Submitters blocked on a full queue return ErrClosed.
-// It is safe to call more than once.
+// If the pool was never started, the queued tasks don't run and get
+// ErrClosed as their response. It is safe to call more than once.
 func (wp *Pool[V]) Shutdown() {
 	wp.mu.Lock()
-	if !wp.closed {
-		wp.closed = true
+	if wp.state != stateClosed {
+		started := wp.state == stateStarted
+		wp.state = stateClosed
 		close(wp.done)       // wakes every blocked submitter
 		wp.submitters.Wait() // they return promptly now
 		close(wp.tasksChan)  // no sender is left, so closing is safe
+
+		if !started {
+			// Nobody will run the queued tasks; answer them here so their
+			// callers don't wait forever.
+			for job := range wp.tasksChan {
+				wp.deliver(job.Result, Response[V]{Err: ErrClosed})
+			}
+		}
 	}
 	wp.mu.Unlock()
 
@@ -139,8 +188,8 @@ func (wp *Pool[V]) worker(ctx context.Context) {
 
 		// Keep draining the queue after cancellation so every submitted
 		// task still gets a response.
-		if err := ctx.Err(); err != nil {
-			res.Err = err
+		if ctx.Err() != nil {
+			res.Err = stoppedError(ctx)
 		} else {
 			res.Value, res.Err = safeExec(ctx, job.Exec)
 		}

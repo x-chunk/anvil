@@ -43,10 +43,9 @@ func TestWorkerPassesContextToExec(t *testing.T) {
 func TestWorkerSkipsTasksAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	wp := New[int](1, 1)
-	wp.Start(ctx)
 	defer wp.Shutdown()
-	cancel()
 
+	// Queue the task first, so it is dequeued only after the cancel.
 	var ran atomic.Bool
 	res := make(chan Response[int], 1)
 	wp.Submit(Task[int]{
@@ -56,8 +55,10 @@ func TestWorkerSkipsTasksAfterCancel(t *testing.T) {
 			return 1, nil
 		},
 	})
-	if got := recv(t, res); !errors.Is(got.Err, context.Canceled) {
-		t.Fatalf("Err = %v, want context.Canceled", got.Err)
+	cancel()
+	wp.Start(ctx)
+	if got := recv(t, res); !errors.Is(got.Err, context.Canceled) || !errors.Is(got.Err, ErrStopped) {
+		t.Fatalf("Err = %v, want ErrStopped wrapping context.Canceled", got.Err)
 	}
 	if ran.Load() {
 		t.Fatal("Exec ran after the pool context was cancelled")
@@ -272,5 +273,50 @@ func TestShutdownWithUnreadResult(t *testing.T) {
 	// The response is still delivered to a late receiver.
 	if got := recv(t, unread); got.Value != 1 {
 		t.Fatalf("got %+v, want 1", got)
+	}
+}
+
+func TestSubmitFailsFastAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	wp := New[int](1, 1)
+	wp.Start(ctx)
+	defer wp.Shutdown()
+	cancel()
+
+	err := wp.Submit(Task[int]{Exec: func(context.Context) (int, error) { return 0, nil }})
+	if !errors.Is(err, ErrStopped) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Submit err = %v, want ErrStopped wrapping context.Canceled", err)
+	}
+}
+
+func TestShutdownBeforeStartAnswersQueuedTasks(t *testing.T) {
+	wp := New[int](1, 2)
+
+	var ran atomic.Bool
+	res := make(chan Response[int], 1)
+	if err := wp.Submit(Task[int]{Result: res, Exec: func(context.Context) (int, error) {
+		ran.Store(true)
+		return 0, nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	wp.Shutdown()
+	if got := recv(t, res); !errors.Is(got.Err, ErrClosed) {
+		t.Fatalf("Err = %v, want ErrClosed", got.Err)
+	}
+
+	wp.Start(context.Background()) // must be a no-op now
+	time.Sleep(20 * time.Millisecond)
+	if ran.Load() {
+		t.Fatal("a task ran after Shutdown")
+	}
+}
+
+func TestStartRacingShutdown(t *testing.T) {
+	for range 50 {
+		wp := New[int](4, 1)
+		go wp.Start(context.Background())
+		wp.Shutdown()
 	}
 }

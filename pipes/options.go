@@ -16,31 +16,49 @@ type Option[In any, Out any] func(*Pipe[In, Out])
 
 // WithWorkerPool makes a Pipe run its middleware on wp, so several calls
 // overlap and the pool bounds how many run at once. The pool can be shared
-// between pipes. Results are sent to out as they complete, so order is not
-// kept.
+// between pipes with the same Out type; for different types use a
+// Pool[any] through WithExecutor and an adapter. Results are sent to out as
+// they complete, so order is not kept unless WithOrdered is set. A slow
+// reader of out holds workers of the pool, which then can't serve other
+// pipes.
 //
-// WithWorkerPool and WithConcurrency are alternatives: if both are given,
-// the last one wins.
+// Like WithConcurrency, it has no effect on a pipe without a middleware.
+//
+// WithWorkerPool, WithExecutor and WithConcurrency are alternatives: if
+// several are given, the last one wins.
 func WithWorkerPool[In any, Out any](wp *worker.Pool[Out]) Option[In, Out] {
+	if wp == nil {
+		// A nil *worker.Pool in a non-nil interface would look like a set
+		// executor.
+		return WithExecutor[In, Out](nil)
+	}
+	return WithExecutor[In, Out](wp)
+}
+
+// WithExecutor is like WithWorkerPool but accepts any Executor, so the
+// middleware can run on a custom scheduler.
+func WithExecutor[In any, Out any](e Executor[Out]) Option[In, Out] {
 	return func(p *Pipe[In, Out]) {
-		p.workerPool = wp
+		p.executor = e
 		p.concurrency = 0
 	}
 }
 
 // WithConcurrency makes a Pipe run its middleware concurrently, with at most
 // n calls in flight at a time. Results are sent to out as they complete, so
-// order is not kept. It panics if n is not positive.
+// order is not kept unless WithOrdered is set. It panics if n is not
+// positive. A pipe without a middleware only forwards values, so it ignores
+// this option and stays sequential.
 //
-// WithConcurrency and WithWorkerPool are alternatives: if both are given,
-// the last one wins.
+// WithConcurrency, WithWorkerPool and WithExecutor are alternatives: if
+// several are given, the last one wins.
 func WithConcurrency[In any, Out any](n int) Option[In, Out] {
 	if n <= 0 {
 		panic("pipes: concurrency must be positive")
 	}
 	return func(p *Pipe[In, Out]) {
 		p.concurrency = n
-		p.workerPool = nil
+		p.executor = nil
 	}
 }
 

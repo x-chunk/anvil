@@ -29,9 +29,9 @@ type Pipe[In any, Out any] struct {
 	drainTimeout time.Duration
 	keepOutOpen  bool
 	pausable     bool
-	workerPool   *worker.Pool[Out]
+	executor     Executor[Out]
 	// concurrency limits in-flight middleware calls when there is no worker
-	// pool; 0 means the pipe is sequential unless workerPool is set.
+	// pool; 0 means the pipe is sequential unless executor is set.
 	concurrency int
 
 	gate pauseGate
@@ -118,6 +118,15 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 	}
 
 	return pipe
+}
+
+// Executor runs the middleware calls of a Pipe set up with WithExecutor.
+// *worker.Pool implements it. SubmitCtx must run the task's Exec exactly
+// once with a context, unless it returns an error, and then send exactly one
+// Response to the task's Result; an error in that Response means Exec did
+// not run.
+type Executor[Out any] interface {
+	SubmitCtx(ctx context.Context, task worker.Task[Out]) error
 }
 
 // Forward creates a Pipe that moves values from in to out unchanged,

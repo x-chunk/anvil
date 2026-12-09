@@ -437,13 +437,13 @@ func TestWithConcurrencyAndWorkerPoolLastWins(t *testing.T) {
 	wp := worker.New[int](1, 1)
 
 	p := NewPipe(make(chan int), make(chan int), WithWorkerPool[int, int](wp), WithConcurrency[int, int](2))
-	if p.workerPool != nil || p.concurrency != 2 {
-		t.Fatalf("WithConcurrency after WithWorkerPool: pool=%v concurrency=%d", p.workerPool, p.concurrency)
+	if p.executor != nil || p.concurrency != 2 {
+		t.Fatalf("WithConcurrency after WithWorkerPool: pool=%v concurrency=%d", p.executor, p.concurrency)
 	}
 
 	p = NewPipe(make(chan int), make(chan int), WithConcurrency[int, int](2), WithWorkerPool[int, int](wp))
-	if p.workerPool != wp || p.concurrency != 0 {
-		t.Fatalf("WithWorkerPool after WithConcurrency: pool=%v concurrency=%d", p.workerPool, p.concurrency)
+	if p.executor != Executor[int](wp) || p.concurrency != 0 {
+		t.Fatalf("WithWorkerPool after WithConcurrency: pool=%v concurrency=%d", p.executor, p.concurrency)
 	}
 }
 
@@ -1110,4 +1110,36 @@ func TestForwardWithMiddleware(t *testing.T) {
 		t.Fatalf("got %d, want -3", got)
 	}
 	close(in)
+}
+
+// inlineExecutor runs every task on a goroutine of its own.
+type inlineExecutor struct{ calls atomic.Int32 }
+
+func (e *inlineExecutor) SubmitCtx(ctx context.Context, task worker.Task[int]) error {
+	e.calls.Add(1)
+	go func() {
+		v, err := task.Exec(ctx)
+		task.Result <- worker.Response[int]{Value: v, Err: err}
+	}()
+	return nil
+}
+
+func TestWithExecutorAcceptsCustomExecutor(t *testing.T) {
+	e := &inlineExecutor{}
+	in, out := make(chan int), make(chan int)
+	go NewPipe(in, out, WithExecutor[int, int](e), WithMiddleware(pure(func(v int) int { return v + 1 }))).Start(context.Background())
+
+	go func() { in <- 1; in <- 2; close(in) }()
+	got := collect(out)
+	sort.Ints(got)
+	if fmt.Sprint(got) != "[2 3]" || e.calls.Load() != 2 {
+		t.Fatalf("got %v with %d calls, want [2 3] with 2", got, e.calls.Load())
+	}
+}
+
+func TestWithWorkerPoolNilIsSequential(t *testing.T) {
+	p := NewPipe(make(chan int), make(chan int), WithWorkerPool[int, int](nil))
+	if p.executor != nil {
+		t.Fatal("a nil pool set a non-nil executor")
+	}
 }

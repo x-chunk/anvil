@@ -103,11 +103,11 @@ func (r *run[In, Out]) run() error {
 		r.cancel(nil)
 	}()
 
-	async := r.p.middleware != nil && (r.p.workerPool != nil || r.p.concurrency > 0)
+	async := r.p.middleware != nil && (r.p.executor != nil || r.p.concurrency > 0)
 	switch {
 	case !async:
 		r.sequential()
-	case r.p.workerPool != nil:
+	case r.p.executor != nil:
 		r.pooled()
 	default:
 		r.concurrent()
@@ -231,7 +231,7 @@ func (r *run[In, Out]) pooled() {
 		r.inflight[seq] = v
 		r.mu.Unlock()
 
-		err := r.p.workerPool.SubmitCtx(r.ctx, worker.Task[Out]{
+		err := r.p.executor.SubmitCtx(r.ctx, worker.Task[Out]{
 			Result: acks,
 			Exec: func(poolCtx context.Context) (Out, error) {
 				// The middleware gets the pipe's context, as documented,

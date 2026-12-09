@@ -15,8 +15,8 @@ Requires Go 1.22 or newer. The code of the previous major version lives on the
 | Package | |
 |---|---|
 | [`cache`](cache) | **Deprecated:** moved to [`go.xchunk.org/cache`](https://pkg.go.dev/go.xchunk.org/cache). In-memory TTL cache, safe for concurrent use. `GetOrSet` shares one load between concurrent callers, `SetWithTTL` sets a per-item lifetime, expired items are swept automatically. A TTL of 0 means no expiry. |
-| [`worker`](worker) | `Pool`: a fixed number of workers fed from a bounded queue. Context-aware, recovers from panics in tasks. |
-| [`pipes`](pipes) | `Pipe[In, Out]`: connects channels through a (possibly concurrent, possibly fallible) processing step, with `Pause`/`Resume`. |
+| [`worker`](worker) | `Pool`: a fixed number of workers fed from a bounded queue. `Do`/`Go` run a function and return its result, `ShutdownCtx` bounds the shutdown, panics in tasks are recovered as `*PanicError`. |
+| [`pipes`](pipes) | `Pipe[In, Out]`: connects channels through a (possibly concurrent, possibly fallible) processing step with backpressure, optional ordering, failure handling, drain on shutdown and `Pause`/`Resume`. |
 
 ## Examples
 
@@ -44,9 +44,15 @@ in, out := make(chan string), make(chan int)
 p := pipes.NewPipe(in, out,
 	pipes.WithMiddleware(func(_ context.Context, s string) (int, error) { return strconv.Atoi(s) }),
 	pipes.WithConcurrency[string, int](4),
-	pipes.WithErrorHandler[string, int](func(err error) { log.Println(err) }),
+	pipes.WithFailureHandler[string, int](func(_ context.Context, s string, err error) {
+		log.Printf("dropped %q: %v", s, err)
+	}),
 )
-go p.Start(ctx)
+go func() {
+	if err := p.Start(ctx); err != nil {
+		log.Println("pipe stopped:", err)
+	}
+}()
 ```
 
 More runnable examples live next to the code in `example_test.go` files;

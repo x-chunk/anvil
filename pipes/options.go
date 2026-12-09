@@ -137,3 +137,16 @@ func WithPausableProcessing[In any, Out any]() Option[In, Out] {
 		p.pausable = true
 	}
 }
+
+// WithOrdered makes a Pipe in an async mode (WithConcurrency,
+// WithWorkerPool, WithExecutor) deliver results to out in input order.
+// Results that complete early wait in a buffer for the ones before them.
+// The buffer is bounded: with WithConcurrency by n, with an executor by its
+// Size() + Cap() if it has these methods, as *worker.Pool does, and by 64
+// otherwise. When the buffer is full the pipe takes no new values from in
+// until the oldest one completes. Sequential pipes are always ordered.
+func WithOrdered[In any, Out any]() Option[In, Out] {
+	return func(p *Pipe[In, Out]) {
+		p.ordered = true
+	}
+}

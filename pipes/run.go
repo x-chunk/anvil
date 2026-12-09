@@ -205,11 +205,21 @@ func (r *run[In, Out]) pooled() {
 	// never ran can still be reported.
 	r.inflight = make(map[uint64]In)
 
+	// Without WithOrdered, workers blocked on results are the backpressure.
+	// With it, results are buffered until their turn, so the window bounds
+	// how many values can be ahead of the oldest one.
+	var window chan struct{}
+	var release func()
+	if r.p.ordered {
+		window = make(chan struct{}, orderWindow(r.p.executor))
+		release = func() { <-window }
+	}
+
 	collected := make(chan struct{})
 	pending := make(chan int, 1)
 	go func() {
 		defer close(collected)
-		r.collect(results, acks, pending, nil)
+		r.collect(results, acks, pending, release)
 	}()
 
 	submitted := 0
@@ -225,6 +235,15 @@ func (r *run[In, Out]) pooled() {
 		v, ok := r.next()
 		if !ok {
 			return
+		}
+
+		if window != nil {
+			select {
+			case window <- struct{}{}:
+			case <-r.ctx.Done():
+				r.drop(v, context.Cause(r.ctx))
+				return
+			}
 		}
 
 		r.mu.Lock()
@@ -266,8 +285,47 @@ func (r *run[In, Out]) pooled() {
 // It returns once pending has delivered the number of submitted values and
 // that many outcomes have arrived, so no middleware goroutine or worker is
 // ever left blocked on results. release, if not nil, is called after each
-// outcome is finished.
+// outcome is finished. With WithOrdered, outcomes are finished in input
+// order.
 func (r *run[In, Out]) collect(results <-chan item[In, Out], acks <-chan worker.Response[Out], pending <-chan int, release func()) {
+	var (
+		buffered = make(map[uint64]item[In, Out]) // WithOrdered only
+		nextSeq  uint64
+	)
+	finish := func(it item[In, Out]) {
+		r.finish(it)
+		if release != nil {
+			release()
+		}
+	}
+	// flush finishes the buffered outcomes that are next in line, or all
+	// of them once the pipe is stopping: order no longer matters then, and
+	// an outcome that will never arrive must not hold up the others.
+	flush := func() {
+		if r.work.Err() != nil {
+			for seq, it := range buffered {
+				delete(buffered, seq)
+				finish(it)
+			}
+			return
+		}
+		for {
+			it, ok := buffered[nextSeq]
+			if !ok {
+				return
+			}
+			delete(buffered, nextSeq)
+			nextSeq++
+			finish(it)
+		}
+	}
+	defer func() {
+		// Only values cut off by a stop can be left here.
+		for _, it := range buffered {
+			finish(it)
+		}
+	}()
+
 	total, done := -1, 0
 	for total < 0 || done < total {
 		select {
@@ -278,20 +336,41 @@ func (r *run[In, Out]) collect(results <-chan item[In, Out], acks <-chan worker.
 				delete(r.inflight, it.seq)
 				r.mu.Unlock()
 			}
-			r.finish(it)
-			if release != nil {
-				release()
+			if !r.p.ordered {
+				finish(it)
+				continue
 			}
+			buffered[it.seq] = it
+			flush()
 		case res := <-acks:
 			if res.Err != nil && !errors.Is(res.Err, worker.ErrGoexit) {
 				// Exec did not run, so the value never reaches results;
 				// it stays in r.inflight and is reported at the end.
 				done++
 				r.stop(res.Err)
+				flush()
 			}
 		case total = <-pending:
 		}
 	}
+}
+
+// defaultOrderWindow bounds the buffer of WithOrdered for an executor that
+// doesn't report its capacity.
+const defaultOrderWindow = 64
+
+// orderWindow returns how many values may be in flight with WithOrdered on
+// e: what e can hold at once if it tells, a default otherwise.
+func orderWindow(e any) int {
+	if c, ok := e.(interface {
+		Size() int
+		Cap() int
+	}); ok {
+		if n := c.Size() + c.Cap(); n > 0 {
+			return n
+		}
+	}
+	return defaultOrderWindow
 }
 
 // call runs the middleware for v. A panic becomes a *worker.PanicError, the

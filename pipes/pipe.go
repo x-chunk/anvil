@@ -29,6 +29,7 @@ type Pipe[In any, Out any] struct {
 	drainTimeout time.Duration
 	keepOutOpen  bool
 	pausable     bool
+	ordered      bool
 	executor     Executor[Out]
 	// concurrency limits in-flight middleware calls when there is no worker
 	// pool; 0 means the pipe is sequential unless executor is set.

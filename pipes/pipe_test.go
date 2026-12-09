@@ -1143,3 +1143,68 @@ func TestWithWorkerPoolNilIsSequential(t *testing.T) {
 		t.Fatal("a nil pool set a non-nil executor")
 	}
 }
+
+func TestOrderedKeepsInputOrder(t *testing.T) {
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			const n = 20
+			in, out := make(chan int), make(chan int)
+			go NewPipe(in, out, mode, WithOrdered[int, int](),
+				WithMiddleware(pure(func(v int) int {
+					// Later values finish first.
+					time.Sleep(time.Duration(n-v) * time.Millisecond / 4)
+					return v
+				})),
+			).Start(context.Background())
+
+			go func() {
+				for i := range n {
+					in <- i
+				}
+				close(in)
+			}()
+			got := collect(out)
+			for i, v := range got {
+				if v != i {
+					t.Fatalf("got %v, want 0..%d in order", got, n-1)
+				}
+			}
+			if len(got) != n {
+				t.Fatalf("got %d values, want %d", len(got), n)
+			}
+		})
+	}
+}
+
+func TestOrderedBoundsTheBuffer(t *testing.T) {
+	const limit = 3
+	release := make(chan struct{})
+	var taken atomic.Int32
+
+	in, out := make(chan int), make(chan int)
+	p := NewPipe(in, out, WithConcurrency[int, int](limit), WithOrdered[int, int](),
+		WithMiddleware(func(_ context.Context, v int) (int, error) {
+			if v == 0 {
+				<-release // the head of the line is slow
+			}
+			return v, nil
+		}),
+	)
+	go p.Start(context.Background())
+
+	go func() {
+		for i := range 10 {
+			in <- i
+			taken.Add(1)
+		}
+		close(in)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if got := taken.Load(); got > limit+1 {
+		t.Fatalf("the pipe took %d values while the oldest was pending, want at most %d", got, limit+1)
+	}
+	close(release)
+	if got := collect(out); fmt.Sprint(got) != "[0 1 2 3 4 5 6 7 8 9]" {
+		t.Fatalf("got %v, want 0..9 in order", got)
+	}
+}

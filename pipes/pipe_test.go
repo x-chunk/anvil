@@ -771,3 +771,79 @@ func TestPipeStopsWhenPoolContextIsDone(t *testing.T) {
 		t.Fatalf("Start = %v, want worker.ErrStopped", err)
 	}
 }
+
+func TestFailureHandlerGetsTheValue(t *testing.T) {
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			type key struct{}
+			ctx := context.WithValue(context.Background(), key{}, "v")
+
+			var mu sync.Mutex
+			failed := map[int]bool{}
+			in, out := make(chan int), make(chan int)
+			go NewPipe(in, out, mode,
+				WithMiddleware(func(_ context.Context, v int) (int, error) {
+					if v%2 == 1 {
+						return 0, errors.New("odd")
+					}
+					return v, nil
+				}),
+				WithFailureHandler[int, int](func(ctx context.Context, v int, err error) {
+					if ctx.Value(key{}) != "v" || err == nil {
+						t.Errorf("handler got ctx without the Start value or a nil error")
+					}
+					mu.Lock()
+					failed[v] = true
+					mu.Unlock()
+				}),
+			).Start(ctx)
+
+			go func() {
+				for i := range 6 {
+					in <- i
+				}
+				close(in)
+			}()
+			collect(out)
+			if fmt.Sprint(failed) != "map[1:true 3:true 5:true]" {
+				t.Fatalf("failed = %v, want the odd values", failed)
+			}
+		})
+	}
+}
+
+func TestStopOnErrorReturnsFirstError(t *testing.T) {
+	for name, mode := range modes(t, context.Background()) {
+		t.Run(name, func(t *testing.T) {
+			bad := errors.New("bad")
+			in, out := make(chan int), make(chan int, 10)
+			p := NewPipe(in, out, mode,
+				WithStopOnError[int, int](),
+				WithMiddleware(func(_ context.Context, v int) (int, error) {
+					if v == 3 {
+						return 0, bad
+					}
+					return v, nil
+				}),
+			)
+			done := make(chan error, 1)
+			go func() { done <- p.Start(context.Background()) }()
+
+			// Keep feeding until the pipe stops; in is never closed.
+			stopped := make(chan struct{})
+			defer close(stopped)
+			go func() {
+				for i := 0; ; i++ {
+					select {
+					case in <- i:
+					case <-stopped:
+						return
+					}
+				}
+			}()
+			if err, _ := recv(t, done); !errors.Is(err, bad) {
+				t.Fatalf("Start = %v, want the middleware error", err)
+			}
+		})
+	}
+}

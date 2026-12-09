@@ -16,9 +16,11 @@ type Pipe[In any, Out any] struct {
 	in  chan In
 	out chan Out
 
-	middleware Middleware[In, Out]
-	onError    func(error)
-	workerPool *worker.Pool[Out]
+	middleware  Middleware[In, Out]
+	onError     func(error)
+	onFailure   func(ctx context.Context, v In, err error)
+	stopOnError bool
+	workerPool  *worker.Pool[Out]
 	// concurrency limits in-flight middleware calls when there is no worker
 	// pool; 0 means the pipe is sequential unless workerPool is set.
 	concurrency int
@@ -39,8 +41,9 @@ var ErrAlreadyStarted = errors.New("pipes: pipe was already started")
 
 // Middleware converts a value of a pipe. It receives the context passed to
 // Start. A value for which it returns an error is dropped instead of being
-// sent to out, and the error is passed to the handler set with
-// WithErrorHandler, if any. In async modes it may be called from several
+// sent to out, and the error is passed to the handlers set with
+// WithErrorHandler and WithFailureHandler, if any; without a handler the
+// value is lost silently. In async modes it may be called from several
 // goroutines at once.
 type Middleware[In any, Out any] func(ctx context.Context, v In) (Out, error)
 

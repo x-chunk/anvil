@@ -246,7 +246,10 @@ func (r *run[In, Out]) callAndSend(ctx context.Context, v In, results chan<- ite
 // finish reports a failed value or delivers a successful one to out.
 func (r *run[In, Out]) finish(it item[In, Out]) {
 	if it.err != nil {
-		r.reportError(it.err)
+		r.fail(it.in, it.err)
+		if r.p.stopOnError {
+			r.stop(it.err)
+		}
 		return
 	}
 	select {
@@ -255,17 +258,29 @@ func (r *run[In, Out]) finish(it item[In, Out]) {
 	}
 }
 
-// reportError passes err to the error handler. A panic in the handler stops
-// the pipe instead of crashing the goroutine it runs on, which in async
-// modes belongs to the pipe and couldn't be recovered by the caller.
-func (r *run[In, Out]) reportError(err error) {
-	if r.p.onError == nil {
-		return
+// fail passes a failed value to the error and failure handlers.
+func (r *run[In, Out]) fail(v In, err error) {
+	if r.p.onError != nil {
+		r.guard(func() { r.p.onError(err) })
 	}
+	r.reportFailure(v, err)
+}
+
+// reportFailure passes v and err to the failure handler only.
+func (r *run[In, Out]) reportFailure(v In, err error) {
+	if r.p.onFailure != nil {
+		r.guard(func() { r.p.onFailure(r.ctx, v, err) })
+	}
+}
+
+// guard runs a handler. A panic in it stops the pipe instead of crashing
+// the goroutine it runs on, which in async modes belongs to the pipe and
+// couldn't be recovered by the caller.
+func (r *run[In, Out]) guard(handler func()) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			r.stop(&worker.PanicError{Value: rec, Stack: debug.Stack()})
 		}
 	}()
-	r.p.onError(err)
+	handler()
 }

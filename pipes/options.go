@@ -1,6 +1,10 @@
 package pipes
 
-import "go.xchunk.org/anvil/v2/worker"
+import (
+	"context"
+
+	"go.xchunk.org/anvil/v2/worker"
+)
 
 // Option configures a Pipe.
 //
@@ -55,5 +59,28 @@ func WithMiddleware[In any, Out any](mw Middleware[In, Out]) Option[In, Out] {
 func WithErrorHandler[In any, Out any](fn func(error)) Option[In, Out] {
 	return func(p *Pipe[In, Out]) {
 		p.onError = fn
+	}
+}
+
+// WithFailureHandler sets the function called for every value a Pipe drops
+// because of an error, with the value itself, so it can be retried, sent
+// to a dead-letter queue or logged with context. It receives the same
+// errors as the handler of WithErrorHandler, which it can be combined
+// with. ctx carries the values of the context passed to Start.
+//
+// In async modes the handler may be called from several goroutines at once,
+// so it must be safe for concurrent use.
+func WithFailureHandler[In any, Out any](fn func(ctx context.Context, v In, err error)) Option[In, Out] {
+	return func(p *Pipe[In, Out]) {
+		p.onFailure = fn
+	}
+}
+
+// WithStopOnError makes a Pipe stop at the first value that fails: the
+// value is still reported to the handlers, then Start cancels the remaining
+// work, closes out and returns that error.
+func WithStopOnError[In any, Out any]() Option[In, Out] {
+	return func(p *Pipe[In, Out]) {
+		p.stopOnError = true
 	}
 }

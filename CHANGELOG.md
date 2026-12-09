@@ -5,10 +5,14 @@ All notable changes to this module are listed here. The module follows
 
 ## Unreleased
 
+## 2.3.0 - 2026-12-09
+
 ### Removed
 
 - `result`: the experimental package is removed. It was the only reason the
-  module required Go 1.27.
+  module required Go 1.27. Its API was marked experimental and excluded from
+  the compatibility promise, so the removal ships in a minor release; code
+  that imports it must vendor it or stay on v2.2.x.
 
 ### Changed
 

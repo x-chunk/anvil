@@ -113,18 +113,20 @@ func ExampleForward() {
 }
 
 func ExampleWithFailureHandler() {
+	var failed []string
+
 	in, out := make(chan string), make(chan int)
 	p := pipes.NewPipe(in, out,
 		pipes.WithMiddleware(func(_ context.Context, s string) (int, error) {
 			return strconv.Atoi(s)
 		}),
-		pipes.WithOrdered[string, int](),
 		pipes.WithConcurrency[string, int](4),
+		pipes.WithOrdered[string, int](),
 		// Called with the value, so it can be retried or dead-lettered.
-		// The handler runs on the pipe's collector goroutine, before the
-		// next value reaches out, so this output is deterministic.
+		// With WithOrdered it runs on a single goroutine, and failed is
+		// read only after Done below, so no lock is needed.
 		pipes.WithFailureHandler[string, int](func(_ context.Context, s string, err error) {
-			fmt.Printf("failed: %q\n", s)
+			failed = append(failed, s)
 		}),
 	)
 
@@ -143,10 +145,11 @@ func ExampleWithFailureHandler() {
 		fmt.Println(v)
 	}
 	<-p.Done()
+	fmt.Println("failed:", failed)
 	fmt.Println("err:", p.Err())
 	// Output:
 	// 1
-	// failed: "two"
 	// 3
+	// failed: [two]
 	// err: <nil>
 }

@@ -26,9 +26,12 @@ type Task[V any] struct {
 	Exec func(ctx context.Context) (V, error)
 
 	// Result receives exactly one Response when the task completes. It may
-	// be nil if the outcome is not needed. The worker sends on it
-	// synchronously, so use a buffered channel (capacity >= 1) or make
-	// sure a receiver is always waiting; otherwise the worker stays blocked.
+	// be nil if the outcome is not needed. While the pool runs, the worker
+	// sends on it synchronously, so use a buffered channel (capacity >= 1)
+	// or make sure a receiver is always waiting; otherwise the worker stays
+	// blocked. Once Shutdown has begun, a response that can't be delivered
+	// at once is sent from a background goroutine instead, which leaks if
+	// nobody ever receives it.
 	Result chan Response[V]
 }
 
@@ -142,10 +145,27 @@ func (wp *Pool[V]) worker(ctx context.Context) {
 			res.Value, res.Err = safeExec(ctx, job.Exec)
 		}
 
-		// A nil Result means the caller doesn't care about the outcome;
-		// sending on a nil channel would block this worker forever.
-		if job.Result != nil {
-			job.Result <- res
+		wp.deliver(job.Result, res)
+	}
+}
+
+// deliver sends res to ch. While the pool runs it blocks until the
+// response is received. Once Shutdown has begun, a response nobody is
+// waiting for is handed to a background goroutine, so an unread Result
+// can't keep the worker, and Shutdown with it, from finishing.
+func (wp *Pool[V]) deliver(ch chan Response[V], res Response[V]) {
+	// A nil Result means the caller doesn't care about the outcome;
+	// sending on a nil channel would block forever.
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- res:
+	case <-wp.done:
+		select {
+		case ch <- res:
+		default:
+			go func() { ch <- res }()
 		}
 	}
 }

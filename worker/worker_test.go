@@ -254,3 +254,23 @@ func TestSubmitCtxHonorsDeadlineWhileShutdownWaits(t *testing.T) {
 	}
 	close(release)
 }
+
+func TestShutdownWithUnreadResult(t *testing.T) {
+	wp := New[int](1, 1)
+	wp.Start(context.Background())
+
+	unread := make(chan Response[int]) // unbuffered and never read
+	if err := wp.Submit(Task[int]{Result: unread, Exec: func(context.Context) (int, error) { return 1, nil }}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond) // let the worker block on the send
+
+	shutdown := make(chan struct{})
+	go func() { wp.Shutdown(); close(shutdown) }()
+	recv(t, shutdown)
+
+	// The response is still delivered to a late receiver.
+	if got := recv(t, unread); got.Value != 1 {
+		t.Fatalf("got %+v, want 1", got)
+	}
+}

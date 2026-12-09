@@ -67,13 +67,13 @@ type Task[V any] struct {
 // and answer queued ones with ErrStopped, but the workers keep running
 // until Shutdown is called, so Shutdown is required in every case.
 type Pool[V any] struct {
-	tasksChan chan Task[V]
-	wg        sync.WaitGroup
-	size      int
+	tasks chan Task[V]
+	wg    sync.WaitGroup
+	size  int
 
 	// done is closed by Shutdown to wake submitters blocked on a full
 	// queue. submitters counts the SubmitCtx calls past the closed check,
-	// so Shutdown can wait for them before it closes tasksChan.
+	// so Shutdown can wait for them before it closes tasks.
 	done       chan struct{}
 	submitters sync.WaitGroup
 
@@ -94,42 +94,42 @@ func New[V any](size, queueSize int) *Pool[V] {
 		panic("worker: pool size must be positive")
 	}
 	return &Pool[V]{
-		tasksChan: make(chan Task[V], queueSize),
-		size:      size,
-		done:      make(chan struct{}),
-		exited:    make(chan struct{}),
+		tasks:  make(chan Task[V], queueSize),
+		size:   size,
+		done:   make(chan struct{}),
+		exited: make(chan struct{}),
 	}
 }
 
 // Start launches the workers. Only the first call has an effect; later
 // calls, and calls after Shutdown, are ignored, so the pool never runs more
 // than size workers.
-func (wp *Pool[V]) Start(ctx context.Context) {
+func (p *Pool[V]) Start(ctx context.Context) {
 	// mu orders wg.Add against the wg.Wait in Shutdown.
-	wp.mu.Lock()
-	defer wp.mu.Unlock()
-	if wp.state != stateNew {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state != stateNew {
 		return
 	}
-	wp.state = stateStarted
-	wp.ctx = ctx
+	p.state = stateStarted
+	p.ctx = ctx
 
-	wp.wg.Add(wp.size)
-	for range wp.size {
-		go wp.worker(ctx)
+	p.wg.Add(p.size)
+	for range p.size {
+		go p.worker(ctx)
 	}
 }
 
 // Submit enqueues a task, blocking while the queue is full. It returns
 // ErrClosed if the pool has been shut down.
-func (wp *Pool[V]) Submit(task Task[V]) error {
-	return wp.SubmitCtx(context.Background(), task)
+func (p *Pool[V]) Submit(task Task[V]) error {
+	return p.SubmitCtx(context.Background(), task)
 }
 
 // SubmitCtx is like Submit but gives up with ctx.Err() if ctx is done
 // before the task could be enqueued. Once the context passed to Start is
 // done it returns an error wrapping ErrStopped.
-func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
+func (p *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -137,24 +137,24 @@ func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 	// No lock is held across the blocking send below: Shutdown must be able
 	// to start while submitters wait for room in the queue, even if no
 	// worker is draining it.
-	wp.mu.Lock()
-	if wp.state == stateClosed {
-		wp.mu.Unlock()
+	p.mu.Lock()
+	if p.state == stateClosed {
+		p.mu.Unlock()
 		return ErrClosed
 	}
-	if wp.state == stateStarted && wp.ctx.Err() != nil {
-		wp.mu.Unlock()
-		return stoppedError(wp.ctx)
+	if p.state == stateStarted && p.ctx.Err() != nil {
+		p.mu.Unlock()
+		return stoppedError(p.ctx)
 	}
 	// Registered under mu, so Shutdown can't miss this submitter.
-	wp.submitters.Add(1)
-	wp.mu.Unlock()
-	defer wp.submitters.Done()
+	p.submitters.Add(1)
+	p.mu.Unlock()
+	defer p.submitters.Done()
 
 	select {
-	case wp.tasksChan <- task:
+	case p.tasks <- task:
 		return nil
-	case <-wp.done:
+	case <-p.done:
 		return ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
@@ -169,56 +169,56 @@ func (wp *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 // Shutdown waits for every queued and running task; use ShutdownCtx to
 // bound the wait. Calling it from inside a task deadlocks, because it
 // waits for the worker running that task.
-func (wp *Pool[V]) Shutdown() {
-	_ = wp.ShutdownCtx(context.Background())
+func (p *Pool[V]) Shutdown() {
+	_ = p.ShutdownCtx(context.Background())
 }
 
 // ShutdownCtx is like Shutdown but stops waiting when ctx is done and
 // returns ctx.Err(). The pool is closed for new tasks either way, and the
 // workers keep finishing the queued tasks in the background.
-func (wp *Pool[V]) ShutdownCtx(ctx context.Context) error {
-	wp.mu.Lock()
-	if wp.state != stateClosed {
-		started := wp.state == stateStarted
-		wp.state = stateClosed
-		close(wp.done)       // wakes every blocked submitter
-		wp.submitters.Wait() // they return promptly now
-		close(wp.tasksChan)  // no sender is left, so closing is safe
+func (p *Pool[V]) ShutdownCtx(ctx context.Context) error {
+	p.mu.Lock()
+	if p.state != stateClosed {
+		started := p.state == stateStarted
+		p.state = stateClosed
+		close(p.done)       // wakes every blocked submitter
+		p.submitters.Wait() // they return promptly now
+		close(p.tasks)      // no sender is left, so closing is safe
 
 		if !started {
 			// Nobody will run the queued tasks; answer them here so their
 			// callers don't wait forever.
-			for job := range wp.tasksChan {
-				wp.deliver(job.Result, Response[V]{Err: ErrClosed})
+			for job := range p.tasks {
+				p.deliver(job.Result, Response[V]{Err: ErrClosed})
 			}
 		}
 	}
-	wp.mu.Unlock()
+	p.mu.Unlock()
 
-	wp.exitedOnce.Do(func() {
+	p.exitedOnce.Do(func() {
 		go func() {
-			wp.wg.Wait()
-			close(wp.exited)
+			p.wg.Wait()
+			close(p.exited)
 		}()
 	})
 
 	select {
-	case <-wp.exited:
+	case <-p.exited:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-func (wp *Pool[V]) worker(ctx context.Context) {
-	defer wp.wg.Done()
-	for job := range wp.tasksChan {
-		wp.run(ctx, job)
+func (p *Pool[V]) worker(ctx context.Context) {
+	defer p.wg.Done()
+	for job := range p.tasks {
+		p.run(ctx, job)
 	}
 }
 
 // run executes one task and delivers its response.
-func (wp *Pool[V]) run(ctx context.Context, job Task[V]) {
+func (p *Pool[V]) run(ctx context.Context, job Task[V]) {
 	completed := false
 	defer func() {
 		// Panics are recovered by safeExec, so the only way to get here
@@ -227,9 +227,9 @@ func (wp *Pool[V]) run(ctx context.Context, job Task[V]) {
 		// wg can't reach zero in between, because this worker's Done runs
 		// after the Add.
 		if !completed {
-			wp.deliver(job.Result, Response[V]{Err: ErrGoexit})
-			wp.wg.Add(1)
-			go wp.worker(ctx)
+			p.deliver(job.Result, Response[V]{Err: ErrGoexit})
+			p.wg.Add(1)
+			go p.worker(ctx)
 		}
 	}()
 
@@ -243,14 +243,14 @@ func (wp *Pool[V]) run(ctx context.Context, job Task[V]) {
 	}
 	completed = true
 
-	wp.deliver(job.Result, res)
+	p.deliver(job.Result, res)
 }
 
 // deliver sends res to ch. While the pool runs it blocks until the
 // response is received. Once Shutdown has begun, a response nobody is
 // waiting for is handed to a background goroutine, so an unread Result
 // can't keep the worker, and Shutdown with it, from finishing.
-func (wp *Pool[V]) deliver(ch chan Response[V], res Response[V]) {
+func (p *Pool[V]) deliver(ch chan Response[V], res Response[V]) {
 	// A nil Result means the caller doesn't care about the outcome;
 	// sending on a nil channel would block forever.
 	if ch == nil {
@@ -258,7 +258,7 @@ func (wp *Pool[V]) deliver(ch chan Response[V], res Response[V]) {
 	}
 	select {
 	case ch <- res:
-	case <-wp.done:
+	case <-p.done:
 		select {
 		case ch <- res:
 		default:

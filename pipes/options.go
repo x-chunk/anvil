@@ -109,3 +109,13 @@ func WithKeepOutOpen[In any, Out any]() Option[In, Out] {
 		p.keepOutOpen = true
 	}
 }
+
+// WithPausableProcessing makes Pause stop the processing too: while the
+// pipe is paused, Start takes no new values from in. Values it took before
+// the Pause still finish. Without this option Pause only affects Read,
+// Write, ReadCtx and WriteCtx.
+func WithPausableProcessing[In any, Out any]() Option[In, Out] {
+	return func(p *Pipe[In, Out]) {
+		p.pausable = true
+	}
+}

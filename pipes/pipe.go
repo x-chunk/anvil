@@ -25,6 +25,7 @@ type Pipe[In any, Out any] struct {
 	// the context passed to Start is done; 0 drops them at once.
 	drainTimeout time.Duration
 	keepOutOpen  bool
+	pausable     bool
 	workerPool   *worker.Pool[Out]
 	// concurrency limits in-flight middleware calls when there is no worker
 	// pool; 0 means the pipe is sequential unless workerPool is set.
@@ -292,15 +293,16 @@ func (p *Pipe[In, Out]) Err() error {
 	}
 }
 
-// Pause makes Read and Write block until Resume is called. The processing
-// done by Start and direct use of the channels are not affected. Pauses
+// Pause makes Read, Write, ReadCtx and WriteCtx block until Resume is
+// called. The processing done by Start is not affected unless
+// WithPausableProcessing is set; direct use of the channels never is. Pauses
 // don't nest: a single Resume releases the pipe however many times Pause
 // was called.
 func (p *Pipe[In, Out]) Pause() {
 	p.gate.pause()
 }
 
-// Resume releases Read and Write calls blocked by Pause.
+// Resume releases the calls blocked by Pause.
 func (p *Pipe[In, Out]) Resume() {
 	p.gate.resume()
 }

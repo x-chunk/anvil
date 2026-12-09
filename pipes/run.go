@@ -127,12 +127,19 @@ func (r *run[In, Out]) run() error {
 // next waits for the next input value. It reports false once in is closed
 // or the pipe is stopping.
 func (r *run[In, Out]) next() (In, bool) {
+	var zero In
+	if r.p.pausable {
+		if r.p.gate.wait(r.ctx, nil, nil) != nil {
+			r.setInterrupted()
+			return zero, false
+		}
+	}
+
 	select {
 	case v, ok := <-r.p.in:
 		return v, ok
 	case <-r.ctx.Done():
 		r.setInterrupted()
-		var zero In
 		return zero, false
 	}
 }

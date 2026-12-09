@@ -1053,3 +1053,35 @@ func TestCloseInputReleasesBlockedWriter(t *testing.T) {
 		t.Fatalf("WriteCtx = %v, want ErrInputClosed", err)
 	}
 }
+
+func TestPausableProcessingStopsIntake(t *testing.T) {
+	in, out := make(chan int, 1), make(chan int, 1)
+	p := NewPipe(in, out, WithPausableProcessing[int, int]())
+	p.Pause()
+	go p.Start(context.Background())
+
+	in <- 1 // goes directly into the channel, bypassing the gate
+	select {
+	case <-out:
+		t.Fatal("a value was processed while paused")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	p.Resume()
+	if got, _ := recv(t, out); got != 1 {
+		t.Fatalf("got %d, want 1", got)
+	}
+	close(in)
+}
+
+func TestPausedPipeStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := NewPipe(make(chan int), make(chan int), WithPausableProcessing[int, int]())
+	p.Pause()
+	go p.Start(ctx)
+	cancel()
+	recv(t, p.Done())
+	if !errors.Is(p.Err(), context.Canceled) {
+		t.Fatalf("Err = %v, want context.Canceled", p.Err())
+	}
+}

@@ -14,6 +14,12 @@ import (
 // it as their Response error.
 var ErrClosed = errors.New("worker: pool is closed")
 
+// ErrQueueFull is returned by TrySubmit when the queue has no room.
+var ErrQueueFull = errors.New("worker: queue is full")
+
+// ErrNilExec is returned when a task without Exec is submitted.
+var ErrNilExec = errors.New("worker: task has no Exec")
+
 // ErrStopped reports that the context passed to Start is done, so the pool
 // can't run tasks any more. It wraps the context's error: errors.Is matches
 // both ErrStopped and, for example, context.Canceled. SubmitCtx returns it
@@ -87,11 +93,14 @@ type Pool[V any] struct {
 }
 
 // New creates a pool of size workers with room for queueSize
-// pending tasks. It panics if size is not positive. Workers are not running
-// until Start is called.
+// pending tasks. It panics if size is not positive or queueSize is
+// negative. Workers are not running until Start is called.
 func New[V any](size, queueSize int) *Pool[V] {
 	if size <= 0 {
 		panic("worker: pool size must be positive")
+	}
+	if queueSize < 0 {
+		panic("worker: queue size must not be negative")
 	}
 	return &Pool[V]{
 		tasks:  make(chan Task[V], queueSize),
@@ -103,8 +112,11 @@ func New[V any](size, queueSize int) *Pool[V] {
 
 // Start launches the workers. Only the first call has an effect; later
 // calls, and calls after Shutdown, are ignored, so the pool never runs more
-// than size workers.
+// than size workers. It panics if ctx is nil.
 func (p *Pool[V]) Start(ctx context.Context) {
+	if ctx == nil {
+		panic("worker: nil context")
+	}
 	// mu orders wg.Add against the wg.Wait in Shutdown.
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -128,8 +140,23 @@ func (p *Pool[V]) Submit(task Task[V]) error {
 
 // SubmitCtx is like Submit but gives up with ctx.Err() if ctx is done
 // before the task could be enqueued. Once the context passed to Start is
-// done it returns an error wrapping ErrStopped.
+// done it returns an error wrapping ErrStopped. A task without Exec is
+// rejected with ErrNilExec.
 func (p *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
+	return p.submit(ctx, task, true)
+}
+
+// TrySubmit enqueues a task only if the queue has room right now, and
+// returns ErrQueueFull otherwise. It never blocks, which makes it the tool
+// for load shedding. Other errors are the same as for Submit.
+func (p *Pool[V]) TrySubmit(task Task[V]) error {
+	return p.submit(context.Background(), task, false)
+}
+
+func (p *Pool[V]) submit(ctx context.Context, task Task[V], block bool) error {
+	if task.Exec == nil {
+		return ErrNilExec
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -151,6 +178,15 @@ func (p *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 	p.mu.Unlock()
 	defer p.submitters.Done()
 
+	if !block {
+		select {
+		case p.tasks <- task:
+			return nil
+		default:
+			return ErrQueueFull
+		}
+	}
+
 	select {
 	case p.tasks <- task:
 		return nil
@@ -159,6 +195,23 @@ func (p *Pool[V]) SubmitCtx(ctx context.Context, task Task[V]) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// Len returns the number of tasks waiting in the queue. The value is a
+// snapshot and may be stale by the time it is used, so it suits metrics,
+// not synchronization.
+func (p *Pool[V]) Len() int {
+	return len(p.tasks)
+}
+
+// Cap returns the capacity of the queue, the queueSize passed to New.
+func (p *Pool[V]) Cap() int {
+	return cap(p.tasks)
+}
+
+// Size returns the number of workers, the size passed to New.
+func (p *Pool[V]) Size() int {
+	return p.size
 }
 
 // Shutdown stops accepting tasks, lets queued tasks finish and waits for

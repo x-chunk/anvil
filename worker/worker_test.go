@@ -393,3 +393,50 @@ func TestShutdownCtxStopsWaiting(t *testing.T) {
 		t.Fatalf("second ShutdownCtx err = %v, want nil", err)
 	}
 }
+
+func TestNewRejectsNegativeQueueSize(t *testing.T) {
+	defer func() {
+		if r := recover(); r != "worker: queue size must not be negative" {
+			t.Fatalf("recovered %v, want the worker: message", r)
+		}
+	}()
+	New[int](1, -1)
+}
+
+func TestStartRejectsNilContext(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected a panic")
+		}
+	}()
+	//lint:ignore SA1012 testing the nil check
+	New[int](1, 1).Start(nil) //nolint:staticcheck
+}
+
+func TestSubmitRejectsNilExec(t *testing.T) {
+	wp := New[int](1, 1)
+	if err := wp.Submit(Task[int]{}); !errors.Is(err, ErrNilExec) {
+		t.Fatalf("Submit err = %v, want ErrNilExec", err)
+	}
+}
+
+func TestTrySubmitAndIntrospection(t *testing.T) {
+	wp := New[int](3, 2) // not started, so nothing drains the queue
+	noop := Task[int]{Exec: func(context.Context) (int, error) { return 0, nil }}
+
+	for i := range 2 {
+		if err := wp.TrySubmit(noop); err != nil {
+			t.Fatalf("TrySubmit %d: %v", i, err)
+		}
+	}
+	if err := wp.TrySubmit(noop); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("TrySubmit on a full queue = %v, want ErrQueueFull", err)
+	}
+	if wp.Len() != 2 || wp.Cap() != 2 || wp.Size() != 3 {
+		t.Fatalf("Len/Cap/Size = %d/%d/%d, want 2/2/3", wp.Len(), wp.Cap(), wp.Size())
+	}
+	wp.Shutdown()
+	if err := wp.TrySubmit(noop); !errors.Is(err, ErrClosed) {
+		t.Fatalf("TrySubmit after Shutdown = %v, want ErrClosed", err)
+	}
+}

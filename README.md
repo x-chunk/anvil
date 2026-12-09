@@ -1,7 +1,8 @@
 # anvil
 
-Anvil — a small Go library of generic building blocks: a TTL cache, a worker
-pool and channel pipes.
+Anvil — a small Go library of generic building blocks: a worker pool and
+channel pipes. (The TTL cache that used to live here has moved to
+[`go.xchunk.org/cache`](https://pkg.go.dev/go.xchunk.org/cache).)
 
 ```sh
 go get go.xchunk.org/anvil/v2
@@ -19,12 +20,6 @@ Requires Go 1.22 or newer. The code of the previous major version lives on the
 | [`pipes`](pipes) | `Pipe[In, Out]`: connects channels through a (possibly concurrent, possibly fallible) processing step with backpressure, optional ordering, failure handling, drain on shutdown and `Pause`/`Resume`. |
 
 ## Examples
-
-```go
-// Cache: the loader runs once even if many goroutines ask for the same key.
-c := cache.New[string, User](time.Minute)
-u, err := c.GetOrSet("alice", func() (User, error) { return loadUser("alice") })
-```
 
 ```go
 // Worker pool.
@@ -76,4 +71,9 @@ see also `go doc`.
 
 ## Versioning
 
-The module follows [semantic versioning](https://semver.org).
+The module follows [semantic versioning](https://semver.org); see
+[CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+
+## License
+
+[MIT](LICENSE).

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"sync/atomic"
 
 	"go.xchunk.org/anvil/v2/worker"
 )
@@ -23,12 +24,18 @@ type Pipe[In any, Out any] struct {
 	concurrency int
 
 	gate pauseGate
+
+	started atomic.Bool
 }
 
 // ErrMiddlewareRequired is returned by Start when a Pipe has no
 // middleware and its input and output types differ, so there is no way to
 // convert the values.
 var ErrMiddlewareRequired = errors.New("pipes: middleware is required when input and output types differ")
+
+// ErrAlreadyStarted is returned by Start when it is called on a Pipe that
+// has been started before. A Pipe is single-use.
+var ErrAlreadyStarted = errors.New("pipes: pipe was already started")
 
 // Middleware converts a value of a pipe. It receives the context passed to
 // Start. A value for which it returns an error is dropped instead of being
@@ -77,7 +84,14 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 // Start also returns early with the pool's error if a worker pool set with
 // WithWorkerPool has been shut down, and with ErrMiddlewareRequired if the
 // pipe has no middleware and In differs from Out.
+//
+// A Pipe is single-use: only the first call to Start runs it, any later
+// call returns ErrAlreadyStarted without touching the channels.
 func (p *Pipe[In, Out]) Start(ctx context.Context) error {
+	if !p.started.CompareAndSwap(false, true) {
+		return ErrAlreadyStarted
+	}
+
 	hasMiddleware := p.middleware != nil
 	async := p.workerPool != nil || p.concurrency > 0
 

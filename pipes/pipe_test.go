@@ -529,3 +529,25 @@ func TestWorkerPoolFailuresGoToErrorHandler(t *testing.T) {
 func pure[In, Out any](f func(In) Out) Middleware[In, Out] {
 	return func(_ context.Context, v In) (Out, error) { return f(v), nil }
 }
+
+func TestStartTwiceReturnsErrAlreadyStarted(t *testing.T) {
+	in, out := make(chan int), make(chan int)
+	p := NewPipe(in, out)
+	close(in)
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatalf("first Start = %v, want nil", err)
+	}
+	if err := p.Start(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
+		t.Fatalf("second Start = %v, want ErrAlreadyStarted", err)
+	}
+}
+
+func TestStartTwiceAfterMiddlewareRequired(t *testing.T) {
+	p := NewPipe(make(chan int), make(chan string))
+	if err := p.Start(context.Background()); !errors.Is(err, ErrMiddlewareRequired) {
+		t.Fatalf("first Start = %v, want ErrMiddlewareRequired", err)
+	}
+	if err := p.Start(context.Background()); !errors.Is(err, ErrAlreadyStarted) {
+		t.Fatalf("second Start = %v, want ErrAlreadyStarted", err)
+	}
+}

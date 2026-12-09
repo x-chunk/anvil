@@ -7,7 +7,7 @@ pool and channel pipes.
 go get go.xchunk.org/anvil/v2
 ```
 
-Requires Go 1.27 or newer. The code of the previous major version lives on the
+Requires Go 1.22 or newer. The code of the previous major version lives on the
 `legacy/v1` branch (`go.xchunk.org/anvil`, v1.x tags).
 
 ## Packages

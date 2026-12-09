@@ -1085,3 +1085,29 @@ func TestPausedPipeStopsOnCancel(t *testing.T) {
 		t.Fatalf("Err = %v, want context.Canceled", p.Err())
 	}
 }
+
+func TestForward(t *testing.T) {
+	in, out := make(chan string), make(chan string)
+	p := Forward(in, out)
+	go p.Start(context.Background())
+
+	in <- "a"
+	if got, _ := recv(t, out); got != "a" {
+		t.Fatalf("got %q, want a", got)
+	}
+	close(in)
+	recv(t, p.Done())
+	if p.Err() != nil {
+		t.Fatalf("Start = %v, want nil", p.Err())
+	}
+}
+
+func TestForwardWithMiddleware(t *testing.T) {
+	in, out := make(chan int), make(chan int)
+	go Forward(in, out, WithMiddleware(pure(func(v int) int { return -v }))).Start(context.Background())
+	in <- 3
+	if got, _ := recv(t, out); got != -3 {
+		t.Fatalf("got %d, want -3", got)
+	}
+	close(in)
+}

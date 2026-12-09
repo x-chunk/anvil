@@ -17,7 +17,10 @@ type Pipe[In any, Out any] struct {
 	in  chan In
 	out chan Out
 
-	middleware  Middleware[In, Out]
+	middleware Middleware[In, Out]
+	// identity forwards a value unchanged. Forward sets it, which proves
+	// at compile time that In and Out are the same type.
+	identity    Middleware[In, Out]
 	onError     func(error)
 	onFailure   func(ctx context.Context, v In, err error)
 	stopOnError bool
@@ -117,6 +120,15 @@ func NewPipe[In any, Out any](in chan In, out chan Out, opts ...Option[In, Out])
 	return pipe
 }
 
+// Forward creates a Pipe that moves values from in to out unchanged,
+// unless a middleware is given. It is the statically checked form of
+// NewPipe for a single type: it can't fail with ErrMiddlewareRequired.
+func Forward[T any](in chan T, out chan T, opts ...Option[T, T]) *Pipe[T, T] {
+	p := NewPipe(in, out, opts...)
+	p.identity = func(_ context.Context, v T) (T, error) { return v, nil }
+	return p
+}
+
 // Start processes values until in is closed (returns nil) or ctx is done
 // (returns ctx.Err()), then waits for work still in flight and closes out,
 // unless WithKeepOutOpen is set.
@@ -167,6 +179,9 @@ func (p *Pipe[In, Out]) Start(ctx context.Context) (err error) {
 func (p *Pipe[In, Out]) processor() (Middleware[In, Out], error) {
 	if p.middleware != nil {
 		return p.middleware, nil
+	}
+	if p.identity != nil {
+		return p.identity, nil
 	}
 	if reflect.TypeFor[In]() != reflect.TypeFor[Out]() {
 		return nil, ErrMiddlewareRequired
